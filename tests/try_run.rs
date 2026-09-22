@@ -7,11 +7,26 @@
 
 #[cfg(test)]
 mod tests {
+  /// Native captured executable and process failure.
+  type CaptureFailure = Box<PredicateFailure<Result<CapturedBinary, TestFailure>>>;
+  use strict_test_support::CapturedBinary;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::TestFailure;
   use strict_test_support::capture_ignored_test;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_that;
+
+  /// Setup and report assertions retain the native compiler outcome.
+  #[derive(Debug, thiserror::Error)]
+  enum RunError {
+    /// Project setup failed before a report was produced.
+    #[error(transparent)]
+    Setup(#[from] ResultFailure<trybuild::TryBuildError>),
+    /// The complete report failed a behavioral check.
+    #[error(transparent)]
+    Report(#[from] Box<PredicateFailure<trybuild::Report>>),
+  }
 
   /// The recorded outcome of the case whose path ends with `file`, if present.
   fn outcome_of<'a>(report: &'a trybuild::Report, file: &str) -> Option<&'a Result<trybuild::Outcome, trybuild::TryBuildError>> {
@@ -28,56 +43,39 @@ mod tests {
     clippy::single_call_fn,
     reason = "the typed-outcome taxonomy assertion keeps every success and failure polarity in one exhaustive behavioral contract"
   )]
-  fn verify_outcome_polarities(report: &trybuild::Report) -> Result<(), TestFailure> {
-    ensure_all(&[
-      (
-        matches!(outcome_of(report, "compile-fail-2.rs"), Some(&Ok(trybuild::Outcome::Passed(_)))),
-        "a compile_fail matching its snapshot passes",
-      ),
-      (
-        matches!(
-          outcome_of(report, "try-run-mismatch.rs"),
+  fn verify_outcome_polarities(report: trybuild::Report) -> Result<trybuild::Report, Box<PredicateFailure<trybuild::Report>>> {
+    ensure_that(
+      report,
+      "every registered fixture retains its expected typed outcome",
+      |checked_report| {
+        (matches!(
+          outcome_of(checked_report, "compile-fail-2.rs"),
+          Some(&Ok(trybuild::Outcome::Passed(_)))
+        )) && (matches!(
+          outcome_of(checked_report, "try-run-mismatch.rs"),
           Some(&Err(trybuild::TryBuildError::Diagnostics(trybuild::DiagnosticsError::Mismatch(_)))),
-        ),
-        "a compile_fail whose output drifts from its snapshot is a mismatch",
-      ),
-      (
-        matches!(
-          outcome_of(report, "compile-fail-0.rs"),
+        )) && (matches!(
+          outcome_of(checked_report, "compile-fail-0.rs"),
           Some(&Err(trybuild::TryBuildError::Diagnostics(
             trybuild::DiagnosticsError::SnapshotMissing { .. }
           ))),
-        ),
-        "a missing snapshot under Verify is reported, not created",
-      ),
-      (
-        matches!(
-          outcome_of(report, "run-pass-0.rs"),
+        )) && (matches!(
+          outcome_of(checked_report, "run-pass-0.rs"),
           Some(&Err(trybuild::TryBuildError::Diagnostics(
             trybuild::DiagnosticsError::ShouldNotHaveCompiled(_)
           ))),
-        ),
-        "a compile_fail that unexpectedly compiles is rejected",
-      ),
-      (
-        matches!(outcome_of(report, "run-pass-1.rs"), Some(&Ok(trybuild::Outcome::Passed(_)))),
-        "a pass-test that compiles and runs cleanly passes",
-      ),
-      (
-        matches!(
-          outcome_of(report, "compile-fail-1.rs"),
-          Some(&Err(trybuild::TryBuildError::Build(trybuild::BuildError::CompileFailed(_)))),
-        ),
-        "a pass-test that fails to build is reported",
-      ),
-      (
-        matches!(
-          outcome_of(report, "run-fail.rs"),
-          Some(&Err(trybuild::TryBuildError::Runner(trybuild::RunnerError::RunFailed(_)))),
-        ),
-        "a pass-test that runs but exits unsuccessfully is reported",
-      ),
-    ])
+        )) && (matches!(outcome_of(checked_report, "run-pass-1.rs"), Some(&Ok(trybuild::Outcome::Passed(_)))))
+          && (matches!(
+            outcome_of(checked_report, "compile-fail-1.rs"),
+            Some(&Err(trybuild::TryBuildError::Build(trybuild::BuildError::CompileFailed(_)))),
+          ))
+          && (matches!(
+            outcome_of(checked_report, "run-fail.rs"),
+            Some(&Err(trybuild::TryBuildError::Runner(trybuild::RunnerError::RunFailed(_)))),
+          ))
+      },
+    )
+    .map_err(Box::new)
   }
 
   /// Asserts the mismatch carries both sides of the diff as data, not printed.
@@ -85,33 +83,22 @@ mod tests {
     clippy::single_call_fn,
     reason = "mismatch payload validation is the independent contract proving expected and actual diagnostics are returned as data"
   )]
-  fn verify_mismatch_diff(report: &trybuild::Report) -> Result<(), TestFailure> {
-    let mismatch_detail = report
-      .cases
-      .iter()
-      .find(|case| case.path.ends_with("try-run-mismatch.rs"))
-      .and_then(|case| case.outcome.as_ref().err())
-      .and_then(|error| {
-        if let trybuild::TryBuildError::Diagnostics(trybuild::DiagnosticsError::Mismatch(ref detail)) = *error {
-          Some(detail)
-        } else {
-          None
-        }
-      });
-    let detail = ensure_some(mismatch_detail, "the mismatch carries its diagnostic detail")?;
-    ensure_all(&[
-      (!detail.expected.is_empty(), "the mismatch carries the expected snapshot"),
-      (
-        detail.actual.contains("the real message"),
-        "the mismatch carries the actual compiler output",
-      ),
-    ])
+  fn verify_mismatch_diff(report: trybuild::Report) -> Result<trybuild::Report, Box<PredicateFailure<trybuild::Report>>> {
+    ensure_that(
+      report,
+      "mismatch reports retain expected and actual compiler output",
+      |checked_report| {
+        matches!(outcome_of(checked_report, "try-run-mismatch.rs"), Some(&Err(trybuild::TryBuildError::Diagnostics(
+        trybuild::DiagnosticsError::Mismatch(ref detail)))) if !detail.expected.is_empty() && detail.actual.contains("the real message"))
+      },
+    )
+    .map_err(Box::new)
   }
 
   /// Runs the full typed-outcome suite as a captured child.
   #[test]
   #[ignore = "driven by try_run_reports_typed_outcomes_without_terminal_output via capture_ignored_test"]
-  fn try_run_reports_typed_outcomes_child() -> Result<(), TestFailure> {
+  fn try_run_reports_typed_outcomes_child() -> Result<(), RunError> {
     // A mixed pass + compile_fail suite, exercising the per-test path and
     // every outcome variant in one run.
     let mut cases = trybuild::TestCases::new();
@@ -123,19 +110,27 @@ mod tests {
     cases.pass("tests/ui/compile-fail-1.rs"); // fails to build -> CompileFailed
     cases.pass("tests/ui/run-fail.rs"); // runs but panics -> RunFailed
 
-    let report = ensure_ok_source(cases.try_run(trybuild::Update::Verify), "try_run sets up the throwaway project")?;
+    let report = ensure_ok(cases.try_run(trybuild::Update::Verify), "try_run sets up the throwaway project")?;
 
-    verify_outcome_polarities(&report)?;
-    verify_mismatch_diff(&report)
+    verify_outcome_polarities(report)
+      .and_then(verify_mismatch_diff)
+      .map(drop)
+      .map_err(Into::into)
   }
 
   /// Re-execs the typed-outcome child and proves `try_run` stays terminal-free.
   #[test]
-  fn try_run_reports_typed_outcomes_without_terminal_output() -> Result<(), TestFailure> {
-    let captured = capture_ignored_test("tests::try_run_reports_typed_outcomes_child")?;
-    ensure_all(&[
-      (captured.status.success(), "the typed-outcome child completed successfully"),
-      (captured.stderr.is_empty(), "try_run wrote nothing to stderr"),
-    ])
+  fn try_run_reports_typed_outcomes_without_terminal_output() -> Result<(), CaptureFailure> {
+    ensure_that(
+      capture_ignored_test("tests::try_run_reports_typed_outcomes_child"),
+      "typed-outcome execution succeeds without terminal output",
+      |checked_outcome| {
+        checked_outcome
+          .as_ref()
+          .is_ok_and(|captured| captured.output.status.success() && captured.output.stderr.is_empty())
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 }

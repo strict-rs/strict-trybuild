@@ -20,6 +20,9 @@ pub(in crate::internal) mod sys;
 
 mod cases;
 
+#[cfg(test)]
+mod test_support;
+
 pub use self::build::BuildError;
 pub use self::build::BuildOutput;
 pub use self::build::CompileFailure;

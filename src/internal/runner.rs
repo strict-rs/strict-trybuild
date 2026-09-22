@@ -890,18 +890,29 @@ impl TrybuildFilters {
 
 #[cfg(test)]
 mod tests {
+  /// Library and binary dependency merges with the source directory.
+  type DependencyMerges = (Directory, Map<String, Dependency>, Map<String, Dependency>);
+  /// Present and missing sources and their native existence-check results.
+  type ExistenceObservations = (TempDir, [error::Result<()>; 2]);
+  use std::io;
+  /// Snapshot transitions, resulting contents, and their workspace.
+  type SnapshotObservations = (TempDir, [error::Result<Outcome>; 3], io::Result<String>);
+  /// Complete reports and aggregate outcomes.
+  type AggregationObservations = ([Report; 3], [error::Result<()>; 3]);
+  /// Both feature-retention outcomes and their manifest.
+  type FeatureRetention = (Manifest, Option<Vec<String>>, Option<Vec<String>>);
+  /// Feature pruning with and without a library target.
+  type FeaturePruning = (Map<String, Vec<String>>, Map<String, Vec<String>>);
+
   use std::path::PathBuf;
-  use std::result::Result as StdResult;
 
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::*;
   use crate::internal::build::cargo::BuildTarget;
+  use crate::internal::test_support::TestResult;
 
   fn expanded(path: impl Into<PathBuf>, expected: Expected) -> ExpandedTest {
     ExpandedTest {
@@ -954,26 +965,26 @@ mod tests {
   }
 
   #[test]
-  fn filter_with_keeps_only_matching_trybuild_arguments() -> StdResult<(), TestFailure> {
+  fn filter_with_keeps_only_matching_trybuild_arguments() -> TestResult<Vec<ExpandedTest>> {
     let mut tests = vec![
       expanded("tests/ui/alpha.rs", Expected::Pass),
       expanded("tests/ui/beta.rs", Expected::CompileFail),
     ];
 
     filter_with(&mut tests, [OsString::from("test"), OsString::from("trybuild=beta.rs")].into_iter());
-    let only = ensure_some(tests.first(), "one filtered test remains")?;
 
-    ensure_all(&[
-      (tests.len() == 1, "trybuild filters remove non-matching cases"),
-      (
-        only.test.path == Path::new("tests/ui/beta.rs"),
-        "trybuild filters keep the matching case",
-      ),
-    ])
+    ensure_that(tests, "filter with keeps only matching trybuild arguments", |checked_tests| {
+      (checked_tests.len() == 1)
+        && (checked_tests
+          .first()
+          .is_some_and(|only| only.test.path == Path::new("tests/ui/beta.rs")))
+    })
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn filter_with_leaves_tests_when_no_filter_is_present() -> StdResult<(), TestFailure> {
+  fn filter_with_leaves_tests_when_no_filter_is_present() -> TestResult<Vec<ExpandedTest>> {
     let mut tests = vec![
       expanded("tests/ui/alpha.rs", Expected::Pass),
       expanded("tests/ui/beta.rs", Expected::CompileFail),
@@ -981,15 +992,15 @@ mod tests {
 
     filter_with(&mut tests, [OsString::from("test")].into_iter());
 
-    ensure_all(&[
-      (tests.len() == 2, "no trybuild filter keeps all cases"),
-      (has_case(&tests, "alpha.rs"), "the first case remains without a filter"),
-      (has_case(&tests, "beta.rs"), "the second case remains without a filter"),
-    ])
+    ensure_that(tests, "filter with leaves tests when no filter is present", |checked_tests| {
+      (checked_tests.len() == 2) && (has_case(checked_tests, "alpha.rs")) && (has_case(checked_tests, "beta.rs"))
+    })
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn filter_with_matches_any_non_empty_trybuild_argument() -> StdResult<(), TestFailure> {
+  fn filter_with_matches_any_non_empty_trybuild_argument() -> TestResult<Vec<ExpandedTest>> {
     let mut tests = vec![
       expanded("tests/ui/alpha.rs", Expected::Pass),
       expanded("tests/ui/beta.rs", Expected::CompileFail),
@@ -1007,16 +1018,18 @@ mod tests {
       .into_iter(),
     );
 
-    ensure_all(&[
-      (tests.len() == 2, "multiple trybuild filters keep every matching case"),
-      (has_case(&tests, "alpha.rs"), "the first non-empty filter is applied"),
-      (has_case(&tests, "gamma.rs"), "the second non-empty filter is applied"),
-      (!has_case(&tests, "beta.rs"), "non-matching cases are removed"),
-    ])
+    ensure_that(tests, "filter with matches any non empty trybuild argument", |checked_tests| {
+      (checked_tests.len() == 2)
+        && (has_case(checked_tests, "alpha.rs"))
+        && (has_case(checked_tests, "gamma.rs"))
+        && (!has_case(checked_tests, "beta.rs"))
+    })
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn filter_with_can_select_no_cases() -> StdResult<(), TestFailure> {
+  fn filter_with_can_select_no_cases() -> TestResult<Vec<ExpandedTest>> {
     let mut tests = vec![
       expanded("tests/ui/alpha.rs", Expected::Pass),
       expanded("tests/ui/beta.rs", Expected::CompileFail),
@@ -1024,11 +1037,13 @@ mod tests {
 
     filter_with(&mut tests, [OsString::from("test"), OsString::from("trybuild=missing")].into_iter());
 
-    ensure(tests.is_empty(), "a filter with no matching path removes every case")
+    ensure_that(tests, "a filter with no matching path removes every case", Vec::is_empty)
+      .map(drop)
+      .map_err(Into::into)
   }
 
   #[test]
-  fn retain_known_features_drops_unknown_active_features() -> StdResult<(), TestFailure> {
+  fn retain_known_features_drops_unknown_active_features() -> TestResult<FeatureRetention> {
     let manifest = Manifest {
       cargo_features: Vec::new(),
       package:        Package {
@@ -1051,26 +1066,37 @@ mod tests {
     let mut features = Some(vec!["diff".to_owned(), "unknown".to_owned(), "serde".to_owned()]);
 
     retain_known_features(&mut features, &manifest);
-    let retained = ensure_some(features.as_ref(), "features remain present after retention")?;
-    let expected = vec!["diff".to_owned(), "serde".to_owned()];
     let mut no_features = None;
     retain_known_features(&mut no_features, &manifest);
+    ensure_that(
+      (manifest, features, no_features),
+      "retention preserves known features and absent detection",
+      |observation| {
+        let checked_features = &observation.1;
+        let checked_no_features = &observation.2;
 
-    ensure_all(&[
-      (retained == &expected, "only manifest-defined features remain"),
-      (no_features.is_none(), "missing active feature detection remains missing"),
-    ])
+        checked_features
+          .as_ref()
+          .is_some_and(|resolved_features| resolved_features == &["diff", "serde"])
+          && checked_no_features.is_none()
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn path_dependencies_of_collects_every_table_with_classification_and_exclusions() -> StdResult<(), TestFailure> {
+  fn path_dependencies_of_collects_every_table_with_classification_and_exclusions() -> TestResult<(TempDir, Vec<PathDependency>)> {
     let fixture = TempDir::new("path-deps")?;
     let legacy_external = fixture.child("legacy-external");
     let dev_external = fixture.child("dev-external");
     let target_external = fixture.child("target-external");
     let target_dev_external = fixture.child("target-dev-external");
     for path in [&legacy_external, &dev_external, &target_external, &target_dev_external] {
-      ensure_ok_source(fs::create_dir_all(path), "external dependency directory can be created")?;
+      fs::create_dir_all(path).map_err(|source| TestFailure::Io {
+        context: "external dependency directory can be created",
+        source,
+      })?;
     }
 
     let mut manifest = dependencies::Manifest::default();
@@ -1127,37 +1153,32 @@ mod tests {
     });
 
     let paths = path_dependencies_of(&manifest, &packages);
-    let names = paths.iter().map(|path| path.name.as_str()).collect::<Vec<_>>();
-    let classes = paths.iter().map(|path| path.class).collect::<Vec<_>>();
 
-    ensure_all(&[
-      (
-        names == ["legacy_external", "dev_external", "target_external", "target_dev_external"],
-        "path dependencies are collected in deterministic manifest-table order",
-      ),
-      (
-        classes
-          == [
-            PathDependencyClass::LegacyTopLevel,
-            PathDependencyClass::Additional,
-            PathDependencyClass::Additional,
-            PathDependencyClass::Additional,
-          ],
-        "only root dependencies receive the historical compatibility class",
-      ),
-      (
-        paths.iter().all(|path| path.normalized_path.as_ref().is_absolute()),
-        "every retained path dependency is canonicalized",
-      ),
-      (
-        paths.len() == 4,
-        "workspace, missing, and non-path entries are excluded from every table",
-      ),
-    ])
+    ensure_that(
+      (fixture, paths),
+      "dependency collection preserves order, classification, canonical paths, and exclusions",
+      |observation| {
+        let checked_paths = &observation.1;
+
+        (checked_paths.iter().map(|path| path.name.as_str()).collect::<Vec<_>>()
+          == ["legacy_external", "dev_external", "target_external", "target_dev_external"])
+          && (checked_paths.iter().map(|path| path.class).collect::<Vec<_>>()
+            == [
+              PathDependencyClass::LegacyTopLevel,
+              PathDependencyClass::Additional,
+              PathDependencyClass::Additional,
+              PathDependencyClass::Additional,
+            ])
+          && (checked_paths.iter().all(|path| path.normalized_path.as_ref().is_absolute()))
+          && (checked_paths.len() == 4)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn aggregate_reports_failures_wip_and_clean_suites() -> StdResult<(), TestFailure> {
+  fn aggregate_reports_failures_wip_and_clean_suites() -> TestResult<AggregationObservations> {
     let clean = Report {
       cases: vec![case_report(
         "tests/ui/pass.rs",
@@ -1190,51 +1211,68 @@ mod tests {
       )],
     };
 
-    ensure_all(&[
-      (aggregate(&clean).is_ok(), "clean reports aggregate successfully"),
-      (aggregate(&failed).is_err(), "case failures make the aggregate fail"),
-      (aggregate(&wip).is_err(), "created wip snapshots make the aggregate fail"),
-    ])
+    let outcomes = [aggregate(&clean), aggregate(&failed), aggregate(&wip)];
+    ensure_that(
+      ([clean, failed, wip], outcomes),
+      "aggregation accepts clean suites and rejects failures and new snapshots",
+      |observation| {
+        let checked_outcomes = &observation.1;
+        matches!(checked_outcomes, [Ok(()), Err(_), Err(_)])
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn snapshot_helpers_verify_missing_and_overwrite_in_place() -> StdResult<(), TestFailure> {
+  fn snapshot_helpers_verify_missing_and_overwrite_in_place() -> TestResult<SnapshotObservations> {
     let fixture = TempDir::new("snapshot-overwrite")?;
     let missing = fixture.child("missing.stderr");
     let overwrite = fixture.child("overwrite.stderr");
 
     let missing_result = missing_snapshot(Update::Verify, missing, "error: missing\n");
     let overwrite_result = missing_snapshot(Update::Overwrite, overwrite.clone(), "error: created\n");
-    let _replaced = overwrite_snapshot(overwrite.clone(), "error: replaced\n").map_err(|source| TestFailure::Caused {
-      context: "overwrite existing snapshot",
-      source:  Box::new(source),
-    })?;
+    let replaced = overwrite_snapshot(overwrite.clone(), "error: replaced\n");
+    let contents = fs::read_to_string(&overwrite);
+    ensure_that(
+      (fixture, [missing_result, overwrite_result, replaced], contents),
+      "verify rejects absence and overwrite creates and replaces snapshots",
+      |observation| {
+        let checked_outcomes = &observation.1;
+        let checked_contents = &observation.2;
 
-    ensure_all(&[
-      (missing_result.is_err(), "verify mode reports a missing snapshot"),
-      (overwrite_result.is_ok(), "overwrite mode creates a missing snapshot in place"),
-      (
-        ensure_ok_source(fs::read_to_string(&overwrite), "overwritten snapshot can be read")? == "error: replaced\n",
-        "overwrite_snapshot replaces the snapshot bytes",
-      ),
-    ])
+        matches!(checked_outcomes, [Err(_), Ok(_), Ok(_)]) && checked_contents.as_ref().is_ok_and(|text| text == "error: replaced\n")
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn check_exists_accepts_files_and_reports_missing_paths() -> StdResult<(), TestFailure> {
+  fn check_exists_accepts_files_and_reports_missing_paths() -> TestResult<ExistenceObservations> {
     let fixture = TempDir::new("check-exists")?;
     let present = fixture.child("present.rs");
-    ensure_ok_source(fs::write(&present, "fn main() {}\n"), "present fixture can be written")?;
+    fs::write(&present, "fn main() {}\n").map_err(|source| TestFailure::Io {
+      context: "present fixture can be written",
+      source,
+    })?;
     let missing = fixture.child("missing.rs");
 
-    ensure_all(&[
-      (check_exists(&present).is_ok(), "existing test sources pass the existence check"),
-      (check_exists(&missing).is_err(), "missing test sources report an open error"),
-    ])
+    let outcomes = [check_exists(&present), check_exists(&missing)];
+    ensure_that(
+      (fixture, outcomes),
+      "existence checks accept files and retain missing-path errors",
+      |observation| {
+        let checked_outcomes = &observation.1;
+        matches!(checked_outcomes, [Ok(()), Err(_)])
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn merge_dependencies_adds_self_only_for_library_targets() -> StdResult<(), TestFailure> {
+  fn merge_dependencies_adds_self_only_for_library_targets() -> TestResult<DependencyMerges> {
     let source_dir = Directory::new("/crate");
     let mut source_dependencies = Map::new();
     let _normal = source_dependencies.insert("normal".to_owned(), dependency(false));
@@ -1249,21 +1287,28 @@ mod tests {
       true,
     );
     let without_lib = merge_dependencies("demo", &source_dir, source_dependencies, source_dev_dependencies, false);
-    let self_dep = ensure_some(with_lib.get("demo"), "library targets add a self dependency")?;
+    ensure_that(
+      (source_dir, with_lib, without_lib),
+      "dependency merging retains normal and dev dependencies and adds self only for libraries",
+      |observation| {
+        let checked_source_dir = &observation.0;
+        let checked_with_lib = &observation.1;
+        let checked_without_lib = &observation.2;
 
-    ensure_all(&[
-      (with_lib.contains_key("normal"), "source dependencies are retained"),
-      (with_lib.contains_key("dev"), "dev dependencies are merged"),
-      (
-        self_dep.path.as_ref().map(Directory::as_ref) == Some(source_dir.as_ref()),
-        "self dependencies point at the source dir",
-      ),
-      (!without_lib.contains_key("demo"), "bin-only crates do not add a self dependency"),
-    ])
+        checked_with_lib.contains_key("normal")
+          && checked_with_lib.contains_key("dev")
+          && checked_with_lib
+            .get("demo")
+            .is_some_and(|dependency| dependency.path.as_ref().map(Directory::as_ref) == Some(checked_source_dir.as_ref()))
+          && !checked_without_lib.contains_key("demo")
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn prune_features_keeps_only_optional_dependency_enables() -> StdResult<(), TestFailure> {
+  fn prune_features_keeps_only_optional_dependency_enables() -> TestResult<FeaturePruning> {
     let mut dependencies = Map::new();
     let _top = dependencies.insert("top".to_owned(), dependency(true));
     let _plain = dependencies.insert("plain".to_owned(), dependency(false));
@@ -1284,27 +1329,34 @@ mod tests {
 
     let with_lib = prune_features(features.clone(), &dependencies, &targets, true, "demo");
     let without_lib = prune_features(features, &dependencies, &targets, false, "demo");
-    let with_lib_enables = ensure_some(with_lib.get("feat"), "feature remains with a library target")?;
-    let without_lib_enables = ensure_some(without_lib.get("feat"), "feature remains without a library target")?;
+    ensure_that(
+      (with_lib, without_lib),
+      "pruning retains optional dependency enables and the library self prefix",
+      |observation| {
+        let checked_with_lib = &observation.0;
+        let checked_without_lib = &observation.1;
 
-    ensure_all(&[
-      (
-        with_lib_enables == &["demo/feat", "dep:top", "dep:targeted"],
-        "library targets prefix self feature enables and keep optional dependencies",
-      ),
-      (
-        without_lib_enables == &["dep:top", "dep:targeted"],
-        "bin-only crates keep optional dependency enables without a self prefix",
-      ),
-    ])
+        checked_with_lib
+          .get("feat")
+          .is_some_and(|enables| enables == &["demo/feat", "dep:top", "dep:targeted"])
+          && checked_without_lib
+            .get("feat")
+            .is_some_and(|enables| enables == &["dep:top", "dep:targeted"])
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn make_manifest_skips_bins_for_expansion_errors() -> StdResult<(), TestFailure> {
+  fn make_manifest_skips_bins_for_expansion_errors() -> TestResult<(TempDir, error::Result<Manifest>)> {
     let fixture = TempDir::new("make-manifest")?;
     let workspace = Directory::new(fixture.child("workspace"));
     let source_dir = Directory::new(fixture.child("source"));
-    ensure_ok_source(fs::create_dir_all(source_dir.as_ref()), "source dir can be created")?;
+    fs::create_dir_all(source_dir.as_ref()).map_err(|source| TestFailure::Io {
+      context: "source dir can be created",
+      source,
+    })?;
     let mut source_manifest = dependencies::Manifest::default();
     source_manifest.package.name = "demo".to_owned();
     let tests = vec![expanded("tests/ui/ok.rs", Expected::CompileFail), ExpandedTest {
@@ -1329,22 +1381,22 @@ mod tests {
       manifest_path: source_dir.join("Cargo.toml"),
     }];
 
-    let manifest =
-      make_manifest(&workspace, "demo-tests", &source_dir, &packages, &tests, source_manifest).map_err(|source| TestFailure::Caused {
-        context: "generated manifest can be built",
-        source:  Box::new(source),
-      })?;
+    let manifest = make_manifest(&workspace, "demo-tests", &source_dir, &packages, &tests, source_manifest);
 
-    ensure_all(&[
-      (manifest.bins.len() == 2, "the placeholder and successful test bins are registered"),
-      (
-        manifest.bins.iter().any(|bin| bin.path.ends_with("tests/ui/ok.rs")),
-        "successful expansions become bins",
-      ),
-      (
-        !manifest.bins.iter().any(|bin| bin.path.ends_with("tests/ui/bad.rs")),
-        "expansion errors do not become bins",
-      ),
-    ])
+    ensure_that(
+      (fixture, manifest),
+      "only successful expansions become generated bins",
+      |observation| {
+        let checked_manifest = &observation.1;
+
+        checked_manifest.as_ref().is_ok_and(|generated| {
+          generated.bins.len() == 2
+            && generated.bins.iter().any(|bin| bin.path.ends_with("tests/ui/ok.rs"))
+            && !generated.bins.iter().any(|bin| bin.path.ends_with("tests/ui/bad.rs"))
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 }

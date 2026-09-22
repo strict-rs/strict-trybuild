@@ -65,38 +65,53 @@ mod tests {
   use std::ffi::OsString;
   use std::result::Result as StdResult;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
 
   use super::*;
 
-  #[test]
-  fn parse_accepts_default_and_known_modes() -> StdResult<(), TestFailure> {
-    let verify = ensure_ok_source(Update::parse(Some(OsStr::new("verify"))), "verify mode parses")?;
-    let wip = ensure_ok_source(Update::parse(Some(OsStr::new("wip"))), "wip mode parses")?;
-    let overwrite = ensure_ok_source(Update::parse(Some(OsStr::new("overwrite"))), "overwrite mode parses")?;
-    let defaulted = ensure_ok_source(Update::parse(None), "unset mode defaults")?;
+  /// Complete parse outcomes for the supported environment modes.
+  type ModeOutcomes<const N: usize> = [Result<Update>; N];
 
-    ensure_all(&[
-      (verify == Update::Verify, "verify selects verify mode"),
-      (wip == Update::Wip, "wip selects wip mode"),
-      (overwrite == Update::Overwrite, "overwrite selects overwrite mode"),
-      (defaulted == Update::Wip, "unset TRYBUILD defaults to wip mode"),
-    ])
+  #[test]
+  fn parse_accepts_default_and_known_modes() -> StdResult<(), Box<PredicateFailure<ModeOutcomes<4>>>> {
+    ensure_that(
+      [
+        Update::parse(Some(OsStr::new("verify"))),
+        Update::parse(Some(OsStr::new("wip"))),
+        Update::parse(Some(OsStr::new("overwrite"))),
+        Update::parse(None),
+      ],
+      "supported modes parse and an unset mode defaults to wip",
+      |checked_outcomes| {
+        matches!(checked_outcomes, &[
+          Ok(Update::Verify),
+          Ok(Update::Wip),
+          Ok(Update::Overwrite),
+          Ok(Update::Wip)
+        ])
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn parse_rejects_unknown_modes() -> StdResult<(), TestFailure> {
-    let error = Update::parse(Some(OsStr::new("later"))).err();
-    ensure(
-      error.is_some_and(|err| err.to_string().contains("verify")),
-      "unrecognized TRYBUILD values report the supported modes",
-    )?;
-    ensure(
-      Update::parse(Some(OsString::from("later").as_os_str())).is_err(),
-      "unrecognized OsString values are rejected",
+  fn parse_rejects_unknown_modes() -> StdResult<(), Box<PredicateFailure<ModeOutcomes<2>>>> {
+    ensure_that(
+      [
+        Update::parse(Some(OsStr::new("later"))),
+        Update::parse(Some(OsString::from("later").as_os_str())),
+      ],
+      "unknown modes retain the invalid value and report supported modes",
+      |checked_outcomes| {
+        checked_outcomes.iter().all(|outcome| {
+          matches!(outcome, &Err(SysError::UpdateVar(ref mode)) if mode == "later")
+            && outcome.as_ref().is_err_and(|error| error.to_string().contains("verify"))
+        })
+      },
     )
+    .map(drop)
+    .map_err(Box::new)
   }
 }

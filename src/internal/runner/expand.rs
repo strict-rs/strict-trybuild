@@ -110,6 +110,9 @@ fn glob(pattern: &str) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+  /// Expanded entries and the fixture paths that own them.
+  type ExpansionObservation = (TempDir, Vec<ExpandedTest>, PathBuf, PathBuf);
+
   use std::fs;
   use std::path::Path;
   use std::path::PathBuf;
@@ -117,12 +120,11 @@ mod tests {
 
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::*;
   use crate::internal::model::Expected;
+  use crate::internal::test_support::TestResult;
 
   fn registered(path: impl Into<PathBuf>, expected: Expected) -> Test {
     Test {
@@ -132,15 +134,14 @@ mod tests {
   }
 
   fn touch(path: &Path) -> StdResult<(), TestFailure> {
-    ensure_ok_source(fs::write(path, "fn main() {}\n"), "fixture source file can be written")
-  }
-
-  fn entry(entries: &[ExpandedTest], index: usize) -> StdResult<&ExpandedTest, TestFailure> {
-    ensure_some(entries.get(index), "expanded entry exists")
+    fs::write(path, "fn main() {}\n").map_err(|source| TestFailure::Io {
+      context: "fixture source file can be written",
+      source,
+    })
   }
 
   #[test]
-  fn expand_globs_sorts_matches_and_assigns_names() -> StdResult<(), TestFailure> {
+  fn expand_globs_sorts_matches_and_assigns_names() -> TestResult<ExpansionObservation> {
     let fixture = TempDir::new("expand-globs")?;
     let alpha = fixture.child("a.rs");
     let beta = fixture.child("b.rs");
@@ -149,39 +150,33 @@ mod tests {
 
     let pattern = fixture.child("*.rs").to_string_lossy().into_owned();
     let expanded = expand_globs(&[registered(pattern, Expected::CompileFail)]);
-    let first = entry(&expanded, 0)?;
-    let second = entry(&expanded, 1)?;
 
-    ensure_all(&[
-      (expanded.len() == 2, "glob expansion produces one entry per match"),
-      (
-        first.name.0 == "trybuild000",
-        "first expanded entry receives the first generated name",
-      ),
-      (
-        second.name.0 == "trybuild001",
-        "second expanded entry receives the second generated name",
-      ),
-      (first.test.path == alpha, "glob expansion sorts paths before insertion"),
-      (second.test.path == beta, "glob expansion preserves the sorted second path"),
-      (first.is_from_glob, "glob matches are marked as glob-derived"),
-    ])
+    ensure_that((fixture, expanded, alpha, beta),
+"expand globs sorts matches and assigns names",
+|observation| {
+let checked_expanded = &observation.1;
+let checked_alpha = &observation.2;
+let checked_beta = &observation.3;
+matches!(checked_expanded.as_slice(), [first, second] if first.name.0 == "trybuild000" && second.name.0 == "trybuild001" && first.test.path == *checked_alpha && second.test.path == *checked_beta && first.is_from_glob)
+})
+      .map(drop).map_err(Into::into)
   }
 
   #[test]
-  fn invalid_glob_is_reported_on_the_registered_case() -> StdResult<(), TestFailure> {
+  fn invalid_glob_is_reported_on_the_registered_case() -> TestResult<Vec<ExpandedTest>> {
     let expanded = expand_globs(&[registered("[*.rs", Expected::CompileFail)]);
-    let first = entry(&expanded, 0)?;
 
-    ensure_all(&[
-      (expanded.len() == 1, "invalid globs still produce one reportable entry"),
-      (first.error.is_some(), "invalid glob errors are stored on the entry"),
-      (!first.is_from_glob, "invalid glob entries are not marked as matches"),
-    ])
+    ensure_that(
+      expanded,
+      "invalid glob is reported on the registered case",
+      |checked_expanded| matches!(checked_expanded.as_slice(), [first] if first.error.is_some() && !first.is_from_glob),
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn explicit_paths_override_globs_but_explicit_duplicates_remain() -> StdResult<(), TestFailure> {
+  fn explicit_paths_override_globs_but_explicit_duplicates_remain() -> TestResult<ExpansionObservation> {
     let fixture = TempDir::new("expand-dedup")?;
     let alpha = fixture.child("a.rs");
     let beta = fixture.child("b.rs");
@@ -194,20 +189,15 @@ mod tests {
       registered(beta.clone(), Expected::Pass),
       registered(beta.clone(), Expected::CompileFail),
     ]);
-    let first = entry(&expanded, 0)?;
-    let second = entry(&expanded, 1)?;
-    let third = entry(&expanded, 2)?;
 
-    ensure_all(&[
-      (expanded.len() == 3, "an explicit duplicate remains after overriding a glob match"),
-      (first.test.path == alpha, "the non-overridden glob match remains first"),
-      (second.test.path == beta, "the explicit path replaces the glob-derived entry"),
-      (
-        matches!(second.test.expected, Expected::Pass),
-        "the explicit path overrides the glob expectation",
-      ),
-      (!second.is_from_glob, "the overridden entry is no longer considered glob-derived"),
-      (third.test.path == beta, "a later explicit duplicate is kept as its own entry"),
-    ])
+    ensure_that((fixture, expanded, alpha, beta),
+"explicit paths override globs but explicit duplicates remain",
+|observation| {
+let checked_expanded = &observation.1;
+let checked_alpha = &observation.2;
+let checked_beta = &observation.3;
+matches!(checked_expanded.as_slice(), [first, second, third] if first.test.path == *checked_alpha && second.test.path == *checked_beta && matches!(second.test.expected, Expected::Pass) && !second.is_from_glob && third.test.path == *checked_beta)
+})
+      .map(drop).map_err(Into::into)
   }
 }

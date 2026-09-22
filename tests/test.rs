@@ -10,62 +10,51 @@
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::Expect;
+  /// Complete terminal runner outcome on assertion failure.
+  type RunFailure = Box<PredicateFailure<Result<(), trybuild::TryBuildError>>>;
+  /// Native captured executable and process failure.
+  type CaptureFailure = Box<PredicateFailure<Result<CapturedBinary, TestFailure>>>;
+  use strict_test_support::CapturedBinary;
+  use strict_test_support::PredicateFailure;
   use strict_test_support::TestFailure;
   use strict_test_support::capture_ignored_test;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_expectations;
+  use strict_test_support::ensure_that;
 
   /// Re-execs the terminal-rendering self-test and asserts its report is captured.
   #[test]
-  fn test() -> Result<(), TestFailure> {
-    let captured = capture_ignored_test("tests::self_hosted_run_reports_expected_failures_child")?;
-    ensure(
-      captured.status.success(),
-      "the captured self-hosted run child completed successfully",
-    )?;
-    ensure_expectations(&captured.stderr, &[
-      Expect::Present(
-        "tests/ui/print-stdout.rs",
-        "the captured run report includes the stdout pass fixture",
-      ),
-      Expect::Present("STDOUT:", "the captured run report includes a stdout heading"),
-      Expect::Present(
-        "Chars(['S', 'T', 'D', 'O', 'U', 'T'])",
-        "the captured run report includes the stdout payload",
-      ),
-      Expect::Present(
-        "tests/ui/print-stderr.rs",
-        "the captured run report includes the stderr pass fixture",
-      ),
-      Expect::Present("STDERR:", "the captured run report includes a stderr heading"),
-      Expect::Present(
-        "Chars(['S', 'T', 'D', 'E', 'R', 'R'])",
-        "the captured run report includes the stderr payload",
-      ),
-      Expect::Present(
-        "tests/ui/run-pass-3.rs",
-        "the captured run report includes the unexpected-success fixture",
-      ),
-      Expect::Present(
-        "Expected test case to fail to compile, but it succeeded.",
-        "the captured run report includes the unexpected-success explanation",
-      ),
-      Expect::Present(
-        "tests/ui/run-fail.rs",
-        "the captured run report includes the runtime-failure fixture",
-      ),
-      Expect::Present(
-        "Test case failed at runtime.",
-        "the captured run report includes the runtime-failure explanation",
-      ),
-    ])
+  fn test() -> Result<(), CaptureFailure> {
+    let capture_result = capture_ignored_test("tests::self_hosted_run_reports_expected_failures_child");
+    ensure_that(
+      capture_result,
+      "self-hosted failures render every expected fixture, explanation, and captured stream",
+      |checked_outcome| {
+        checked_outcome.as_ref().is_ok_and(|captured| {
+          captured.output.status.success()
+            && [
+              "tests/ui/print-stdout.rs",
+              "STDOUT:",
+              "Chars(['S', 'T', 'D', 'O', 'U', 'T'])",
+              "tests/ui/print-stderr.rs",
+              "STDERR:",
+              "Chars(['S', 'T', 'D', 'E', 'R', 'R'])",
+              "tests/ui/run-pass-3.rs",
+              "Expected test case to fail to compile, but it succeeded.",
+              "tests/ui/run-fail.rs",
+              "Test case failed at runtime.",
+            ]
+            .into_iter()
+            .all(|needle| String::from_utf8_lossy(&captured.output.stderr).contains(needle))
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   /// Runs the full self-hosted suite through `TestCases::run`.
   #[test]
   #[ignore = "driven by tests::test via capture_ignored_test; a direct run intentionally exercises trybuild's terminal renderer in-process"]
-  fn self_hosted_run_reports_expected_failures_child() -> Result<(), TestFailure> {
+  fn self_hosted_run_reports_expected_failures_child() -> Result<(), RunFailure> {
     let mut cases = trybuild::TestCases::new();
     cases.pass("tests/ui/run-pass-0.rs");
     cases.pass("tests/ui/print-stdout.rs");
@@ -88,9 +77,8 @@ mod tests {
 
     // This self-test deliberately registers files with mismatched expectations
     // (e.g. a passing file as `compile_fail`), so the run is expected to fail.
-    ensure(
-      cases.run().is_err(),
-      "trybuild's self-test fixtures intentionally include failing cases",
-    )
+    ensure_that(cases.run(), "self-hosted fixtures intentionally include failures", Result::is_err)
+      .map(drop)
+      .map_err(Box::new)
   }
 }

@@ -121,29 +121,32 @@ pub(in crate::internal) enum KeepGoing {
 
 #[cfg(test)]
 mod tests {
-  use std::result::Result as StdResult;
-
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure_all;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
 
   use super::*;
 
   #[test]
-  fn selected_reports_registered_case_polarities() -> StdResult<(), TestFailure> {
-    let neither = Selected::from_flags(false, false);
-    let pass_only = Selected::from_flags(true, false);
-    let fail_only = Selected::from_flags(false, true);
-    let both = Selected::from_flags(true, true);
-
-    ensure_all(&[
-      (!neither.has_pass(), "neither selection has no pass tests"),
-      (!neither.both(), "neither selection does not require expected labels"),
-      (pass_only.has_pass(), "pass-only selection has pass tests"),
-      (!pass_only.both(), "pass-only selection does not require expected labels"),
-      (!fail_only.has_pass(), "compile-fail-only selection has no pass tests"),
-      (!fail_only.both(), "compile-fail-only selection does not require expected labels"),
-      (both.has_pass(), "mixed selection has pass tests"),
-      (both.both(), "mixed selection requires expected labels"),
-    ])
+  fn selected_reports_registered_case_polarities() -> StdResult<(), PredicateFailure<[Selected; 4]>> {
+    ensure_that(
+      [
+        Selected::from_flags(false, false),
+        Selected::from_flags(true, false),
+        Selected::from_flags(false, true),
+        Selected::from_flags(true, true),
+      ],
+      "selection preserves every registered case polarity",
+      |&[neither, pass_only, fail_only, both]| {
+        !neither.has_pass()
+          && !neither.both()
+          && pass_only.has_pass()
+          && !pass_only.both()
+          && !fail_only.has_pass()
+          && !fail_only.both()
+          && both.has_pass()
+          && both.both()
+      },
+    )
+    .map(drop)
   }
 }

@@ -442,18 +442,22 @@ impl DependencyFields {
 
 #[cfg(test)]
 mod tests {
+  /// Dependency tables and serialized boolean fields.
+  type BooleanObservations = (Map<String, Dependency>, Map<String, Dependency>, [Result<String, TomlSerError>; 2]);
+  /// Native dependency parsing result.
+  type DependencyParse = Result<Map<String, Dependency>, TomlDeError>;
   use std::fs;
 
   use serde::de::DeserializeOwned;
+  use strict_test_support::PredicateFailure;
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_eq;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
+  use toml::de::Error as TomlDeError;
+  use toml::ser::Error as TomlSerError;
 
   use super::*;
+  use crate::internal::test_support::TestResult;
 
   const GIT_BRANCH_DEP: &str = r#"[dep]
 git = "https://example.com/repo.git"
@@ -474,60 +478,72 @@ rev = "abc123"
   fn manifest_fixture(name: &'static str, manifest: &str) -> Result<(TempDir, Directory), TestFailure> {
     let fixture = TempDir::new(name)?;
     let manifest_dir = Directory::new(fixture.path().to_owned());
-    ensure_ok_source(
-      fs::write(manifest_dir.join("Cargo.toml"), manifest),
-      "manifest fixture can be written",
-    )?;
+    fs::write(manifest_dir.join("Cargo.toml"), manifest).map_err(|source| TestFailure::Io {
+      context: "manifest fixture can be written",
+      source,
+    })?;
     Ok((fixture, manifest_dir))
   }
 
-  fn ensure_round_trip<T>(input: &str, expected: &str) -> Result<Map<String, T>, TestFailure>
+  /// Parse and serialization observations with the complete expected output.
+  #[derive(Debug)]
+  struct RoundTrip<T> {
+    /// Original parsed dependency table or native decoding error.
+    parsed:   Result<Map<String, T>, TomlDeError>,
+    /// Serialization is reached only after a successful parse.
+    rendered: Option<Result<String, TomlSerError>>,
+    /// Complete serialization contract.
+    expected: String,
+  }
+
+  /// A rejected round trip retains both operation outcomes.
+  type RoundTripFailure<T> = Box<PredicateFailure<RoundTrip<T>>>;
+
+  fn ensure_round_trip<T>(input: &str, expected: &str) -> Result<RoundTrip<T>, RoundTripFailure<T>>
   where
     T: Serialize + DeserializeOwned,
   {
-    let parsed = ensure_ok_source(toml::from_str::<Map<String, T>>(input), "manifest entries parse from TOML")?;
-    let rendered = ensure_ok_source(toml::to_string(&parsed), "manifest entries serialize back to TOML")?;
-    ensure_eq(&rendered.as_str(), &expected, "manifest entries round-trip through TOML unchanged")?;
-    Ok(parsed)
+    let parsed = toml::from_str::<Map<String, T>>(input);
+    let rendered = parsed.as_ref().ok().map(toml::to_string);
+    ensure_that(
+      RoundTrip {
+        parsed,
+        rendered,
+        expected: expected.to_owned(),
+      },
+      "manifest entries round-trip through TOML unchanged",
+      |checked_observed| {
+        checked_observed.parsed.is_ok()
+          && checked_observed
+            .rendered
+            .as_ref()
+            .is_some_and(|serialization| serialization.as_ref().is_ok_and(|text| text == &checked_observed.expected))
+      },
+    )
+    .map_err(Box::new)
   }
 
-  fn ensure_unchanged<T>(input: &str) -> Result<Map<String, T>, TestFailure>
+  fn ensure_unchanged<T>(input: &str) -> Result<RoundTrip<T>, RoundTripFailure<T>>
   where
     T: Serialize + DeserializeOwned,
   {
     ensure_round_trip(input, input)
   }
 
-  fn dep_entry<'a, T>(parsed: &'a Map<String, T>, context: &'static str) -> Result<&'a T, TestFailure> {
-    ensure_some(parsed.get("dep"), context)
+  fn git_source_matches(git: &GitSource, branch: Option<&str>, rev: Option<&str>) -> bool {
+    git.repository.as_deref() == Some("https://example.com/repo.git")
+      && git.branch.as_deref() == branch
+      && git.tag.is_none()
+      && git.rev.as_deref() == rev
   }
 
-  fn dependency_from(input: &str, context: &'static str) -> Result<Dependency, TestFailure> {
-    let parsed = ensure_unchanged::<Dependency>(input)?;
-    Ok(dep_entry(&parsed, context)?.clone())
-  }
-
-  fn ensure_git_source(git: &GitSource, branch: Option<&str>, rev: Option<&str>, context: &'static str) -> Result<(), TestFailure> {
-    ensure_all(&[
-      (git.repository.as_deref() == Some("https://example.com/repo.git"), context),
-      (git.branch.as_deref() == branch, context),
-      (git.tag.is_none(), context),
-      (git.rev.as_deref() == rev, context),
-    ])
-  }
-
-  fn ensure_no_git_source(git: &GitSource, context: &'static str) -> Result<(), TestFailure> {
-    ensure_all(&[
-      (git.repository.is_none(), context),
-      (git.branch.is_none(), context),
-      (git.tag.is_none(), context),
-      (git.rev.is_none(), context),
-    ])
+  fn has_no_git_source(git: &GitSource) -> bool {
+    git.repository.is_none() && git.branch.is_none() && git.tag.is_none() && git.rev.is_none()
   }
 
   #[test]
-  fn get_manifest_rewrites_dependency_paths_and_drops_self_dependency() -> Result<(), TestFailure> {
-    let (_fixture, manifest_dir) = manifest_fixture(
+  fn get_manifest_rewrites_dependency_paths_and_drops_self_dependency() -> TestResult<(TempDir, ProjectResult<Manifest>)> {
+    let (fixture, manifest_dir) = manifest_fixture(
       "manifest-deps",
       r#"[dependencies]
 local = { path = "local-crate" }
@@ -542,37 +558,39 @@ target_dev = { path = "target-crate" }
 "#,
     )?;
 
-    let manifest = ensure_ok_source(get_manifest(&manifest_dir), "crate manifest can be read")?;
-    let local = ensure_some(manifest.dependencies.get("local"), "local dependency remains")?;
-    let registry = ensure_some(manifest.dependencies.get("registry"), "registry dependency remains")?;
-    let dev_local = ensure_some(manifest.dev_dependencies.get("dev_local"), "dev dependency remains")?;
-    let target = ensure_some(manifest.target.get("cfg(unix)"), "target dependency table remains")?;
-    let target_dev = ensure_some(target.dev_dependencies.get("target_dev"), "target dev dependency remains")?;
+    let outcome = get_manifest(&manifest_dir);
+    ensure_that(
+      (fixture, outcome),
+      "get manifest rewrites dependency paths and drops self dependency",
+      |observation| {
+        let checked_outcome = &observation.1;
 
-    ensure_all(&[
-      (
-        !manifest.dependencies.contains_key("trybuild"),
-        "trybuild self-dependencies are dropped",
-      ),
-      (
-        local.path.as_ref().is_some_and(|path| path.as_ref().is_absolute()),
-        "normal dependency paths are rewritten to absolute paths",
-      ),
-      (
-        dev_local.path.as_ref().is_some_and(|path| path.as_ref().is_absolute()),
-        "dev dependency paths are rewritten to absolute paths",
-      ),
-      (
-        target_dev.path.as_ref().is_some_and(|path| path.as_ref().is_absolute()),
-        "target dev dependency paths are rewritten to absolute paths",
-      ),
-      (registry.path.is_none(), "registry dependencies keep path absent"),
-    ])
+        checked_outcome.as_ref().is_ok_and(|manifest| {
+          !manifest.dependencies.contains_key("trybuild")
+            && manifest
+              .dependencies
+              .get("local")
+              .is_some_and(|dep| dep.path.as_ref().is_some_and(|path| path.as_ref().is_absolute()))
+            && manifest
+              .dev_dependencies
+              .get("dev_local")
+              .is_some_and(|dep| dep.path.as_ref().is_some_and(|path| path.as_ref().is_absolute()))
+            && manifest
+              .target
+              .get("cfg(unix)")
+              .and_then(|target| target.dev_dependencies.get("target_dev"))
+              .is_some_and(|dep| dep.path.as_ref().is_some_and(|path| path.as_ref().is_absolute()))
+            && manifest.dependencies.get("registry").is_some_and(|dep| dep.path.is_none())
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn workspace_manifest_rewrites_patch_replace_and_dependency_paths() -> Result<(), TestFailure> {
-    let (_fixture, manifest_dir) = manifest_fixture(
+  fn workspace_manifest_rewrites_patch_replace_and_dependency_paths() -> TestResult<(TempDir, error::Result<WorkspaceManifest>)> {
+    let (fixture, manifest_dir) = manifest_fixture(
       "workspace-manifest",
       r#"[workspace.package]
 edition = "2024"
@@ -591,101 +609,101 @@ trybuild = { path = "replacement-self" }
 "#,
     )?;
 
-    let manifest = ensure_ok_source(try_get_workspace_manifest(&manifest_dir), "workspace manifest can be read")?;
-    let shared = ensure_some(manifest.workspace.dependencies.get("shared"), "workspace dependency remains")?;
-    let registry = ensure_some(manifest.patch.get("crates-io"), "registry patch table remains")?;
-    let patched = ensure_some(registry.crates.get("patched"), "non-self patch remains")?;
-    let replacement = ensure_some(manifest.replace.get("old:1.0.0"), "replacement remains")?;
+    let outcome = try_get_workspace_manifest(&manifest_dir);
+    ensure_that(
+      (fixture, outcome),
+      "workspace manifest rewrites patch replace and dependency paths",
+      |observation| {
+        let checked_outcome = &observation.1;
 
-    ensure_all(&[
-      (
-        shared.path.as_ref().is_some_and(|path| path.as_ref().is_absolute()),
-        "workspace dependency paths are rewritten",
-      ),
-      (
-        !manifest.workspace.dependencies.contains_key("trybuild"),
-        "workspace self-dependencies are dropped",
-      ),
-      (
-        patched.path.as_ref().is_some_and(|path| path.is_absolute()),
-        "patch paths are rewritten",
-      ),
-      (!registry.crates.contains_key("trybuild"), "trybuild patches are dropped"),
-      (
-        replacement.path.as_ref().is_some_and(|path| path.is_absolute()),
-        "replacement paths are rewritten",
-      ),
-      (!manifest.replace.contains_key("trybuild"), "trybuild replacements are dropped"),
-    ])
-  }
-
-  #[test]
-  fn package_edition_accepts_strings_and_rejects_invalid_inheritance() -> Result<(), TestFailure> {
-    let direct = ensure_ok_source(
-      toml::from_str::<Package>(
-        r#"name = "demo"
-edition = "2024""#,
-      ),
-      "direct package edition parses",
-    )?;
-    let inherited = ensure_ok_source(
-      toml::from_str::<Package>(
-        r#"name = "demo"
-edition = { workspace = true }"#,
-      ),
-      "workspace package edition parses",
-    )?;
-
-    ensure_all(&[
-      (
-        format!("{:?}", direct.edition).contains("Edition"),
-        "direct editions parse as explicit editions",
-      ),
-      (
-        format!("{:?}", inherited.edition).contains("Inherit"),
-        "workspace=true editions parse as inherited editions",
-      ),
-      (
-        toml::from_str::<Package>(
-          r#"name = "demo"
-edition = { workspace = false }"#,
-        )
-        .is_err(),
-        "workspace=false editions are rejected",
-      ),
-      (
-        toml::from_str::<Package>(
-          r#"name = "demo"
-edition = { workspace = "yes" }"#,
-        )
-        .is_err(),
-        "non-boolean workspace editions are rejected",
-      ),
-    ])
-  }
-
-  #[test]
-  fn non_string_non_table_dependencies_are_rejected() -> Result<(), TestFailure> {
-    ensure(
-      toml::from_str::<Map<String, Dependency>>("dep = 1").is_err(),
-      "dependency entries reject values that are neither strings nor tables",
+        checked_outcome.as_ref().is_ok_and(|manifest| {
+          manifest
+            .workspace
+            .dependencies
+            .get("shared")
+            .is_some_and(|dep| dep.path.as_ref().is_some_and(|path| path.as_ref().is_absolute()))
+            && !manifest.workspace.dependencies.contains_key("trybuild")
+            && manifest
+              .patch
+              .get("crates-io")
+              .is_some_and(|registry| !registry.crates.contains_key("trybuild"))
+            && manifest
+              .patch
+              .get("crates-io")
+              .and_then(|registry| registry.crates.get("patched"))
+              .and_then(|patch| patch.path.as_ref())
+              .is_some_and(|path| path.is_absolute())
+            && manifest
+              .replace
+              .get("old:1.0.0")
+              .is_some_and(|patch| patch.path.as_ref().is_some_and(|path| path.is_absolute()))
+            && !manifest.replace.contains_key("trybuild")
+        })
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn git_table_dependency_round_trips() -> Result<(), TestFailure> {
-    let dep = dependency_from(GIT_BRANCH_DEP, "the git dependency is parsed")?;
-    ensure_git_source(
-      &dep.git,
-      Some("main"),
-      None,
-      "git dependencies preserve repository and branch coordinates",
+  fn package_edition_accepts_strings_and_rejects_invalid_inheritance() -> TestResult<[Result<Package, TomlDeError>; 4]> {
+    let outcomes = [
+      toml::from_str::<Package>("name = 'demo'\nedition = '2024'"),
+      toml::from_str::<Package>("name = 'demo'\nedition = { workspace = true }"),
+      toml::from_str::<Package>("name = 'demo'\nedition = { workspace = false }"),
+      toml::from_str::<Package>("name = 'demo'\nedition = { workspace = 'yes' }"),
+    ];
+    ensure_that(
+      outcomes,
+      "explicit and inherited editions parse while invalid inheritance is rejected",
+      |checked_outcomes| {
+        matches!(checked_outcomes, &[
+          Ok(Package {
+            edition: EditionOrInherit::Edition(Edition::E2024),
+            ..
+          }),
+          Ok(Package {
+            edition: EditionOrInherit::Inherit,
+            ..
+          }),
+          Err(_),
+          Err(_)
+        ])
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn string_shorthand_still_parses() -> Result<(), TestFailure> {
-    let parsed = ensure_round_trip::<Dependency>(
+  fn non_string_non_table_dependencies_are_rejected() -> TestResult<DependencyParse> {
+    ensure_that(
+      toml::from_str::<Map<String, Dependency>>("dep = 1"),
+      "dependency entries reject non-string, non-table values",
+      Result::is_err,
+    )
+    .map(drop)
+    .map_err(Into::into)
+  }
+
+  #[test]
+  fn git_table_dependency_round_trips() -> Result<(), RoundTripFailure<Dependency>> {
+    let observed = ensure_unchanged::<Dependency>(GIT_BRANCH_DEP)?;
+
+    ensure_that(observed, "git table dependency round trips", |checked_observed| {
+      checked_observed.parsed.as_ref().is_ok_and(|parsed| {
+        parsed
+          .get("dep")
+          .is_some_and(|dep| git_source_matches(&dep.git, Some("main"), None))
+      })
+    })
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  #[test]
+  fn string_shorthand_still_parses() -> Result<(), RoundTripFailure<Dependency>> {
+    let observed = ensure_round_trip::<Dependency>(
       r#"dep = "1.0.0"
 "#,
       r#"[dep]
@@ -693,35 +711,35 @@ version = "1.0.0"
 default-features = true
 "#,
     )?;
-    let dep = dep_entry(&parsed, "the shorthand dependency is parsed")?;
-    ensure_all(&[
-      (
-        dep.version.as_deref() == Some("1.0.0"),
-        "string shorthand keeps its version semantics",
-      ),
-      (
-        dep.default_features == Some(true),
-        "string shorthand keeps its default-feature semantics",
-      ),
-    ])?;
-    ensure_no_git_source(
-      &dep.git,
-      "string shorthand keeps its version/default-feature semantics without git coordinates",
-    )
+
+    ensure_that(observed, "string shorthand still parses", |checked_observed| {
+      checked_observed.parsed.as_ref().is_ok_and(|parsed| {
+        parsed
+          .get("dep")
+          .is_some_and(|dep| dep.version.as_deref() == Some("1.0.0") && dep.default_features == Some(true) && has_no_git_source(&dep.git))
+      })
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn unknown_keys_flow_to_rest() -> Result<(), TestFailure> {
-    let dep = dependency_from(UNKNOWN_KEY_DEP, "the dependency with an extra key is parsed")?;
-    ensure_git_source(&dep.git, None, None, "known git keys land in GitSource")?;
-    ensure(
-      dep.rest.contains_key("package"),
-      "known git keys land in GitSource while unknown keys remain in rest",
-    )
+  fn unknown_keys_flow_to_rest() -> Result<(), RoundTripFailure<Dependency>> {
+    let observed = ensure_unchanged::<Dependency>(UNKNOWN_KEY_DEP)?;
+
+    ensure_that(observed, "unknown keys flow to rest", |checked_observed| {
+      checked_observed.parsed.as_ref().is_ok_and(|parsed| {
+        parsed
+          .get("dep")
+          .is_some_and(|dep| git_source_matches(&dep.git, None, None) && dep.rest.contains_key("package"))
+      })
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn dependency_boolean_flags_serialize_only_when_enabled() -> Result<(), TestFailure> {
+  fn dependency_boolean_flags_serialize_only_when_enabled() -> TestResult<BooleanObservations> {
     let mut enabled = Map::new();
     let _inserted_enabled = enabled.insert("dep".to_owned(), Dependency {
       version:          Some("1.0.0".to_owned()),
@@ -745,44 +763,46 @@ default-features = true
       rest:             Map::new(),
     });
 
-    let enabled_rendered = ensure_ok_source(toml::to_string(&enabled), "enabled dependency flags serialize")?;
-    let disabled_rendered = ensure_ok_source(toml::to_string(&disabled), "disabled dependency flags serialize")?;
+    let rendered = [toml::to_string(&enabled), toml::to_string(&disabled)];
+    ensure_that((enabled, disabled, rendered),
+"dependency flags serialize only when enabled",
+|observation| {
+let checked_rendered = &observation.2;
 
-    ensure_all(&[
-      (
-        enabled_rendered.contains("optional = true"),
-        "optional dependencies serialize their enabled flag",
-      ),
-      (
-        enabled_rendered.contains("workspace = true"),
-        "workspace dependencies serialize their enabled flag",
-      ),
-      (
-        !disabled_rendered.contains("optional"),
-        "non-optional dependencies omit the default false flag",
-      ),
-      (
-        !disabled_rendered.contains("workspace"),
-        "non-workspace dependencies omit the default false flag",
-      ),
-    ])
+        matches!(checked_rendered, [Ok(enabled_text), Ok(disabled_text)] if enabled_text.contains("optional = true") && enabled_text.contains("workspace = true")
+        && !disabled_text.contains("optional") && !disabled_text.contains("workspace"))
+
+})
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn absent_git_fields_stay_omitted() -> Result<(), TestFailure> {
-    let dep = dependency_from(VERSION_DEP, "the version dependency is parsed")?;
-    ensure_no_git_source(&dep.git, "absent git coordinates stay absent in parsed data and rendered TOML")
+  fn absent_git_fields_stay_omitted() -> Result<(), RoundTripFailure<Dependency>> {
+    let observed = ensure_unchanged::<Dependency>(VERSION_DEP)?;
+
+    ensure_that(observed, "absent git fields stay omitted", |checked_observed| {
+      checked_observed
+        .parsed
+        .as_ref()
+        .is_ok_and(|parsed| parsed.get("dep").is_some_and(|dep| has_no_git_source(&dep.git)))
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn patch_entry_round_trips() -> Result<(), TestFailure> {
-    let parsed = ensure_unchanged::<Patch>(GIT_REV_PATCH)?;
-    let patch = dep_entry(&parsed, "the git patch is parsed")?;
-    ensure_git_source(
-      &patch.git,
-      None,
-      Some("abc123"),
-      "patch entries preserve git repository and revision coordinates",
-    )
+  fn patch_entry_round_trips() -> Result<(), RoundTripFailure<Patch>> {
+    let observed = ensure_unchanged::<Patch>(GIT_REV_PATCH)?;
+
+    ensure_that(observed, "patch entry round trips", |checked_observed| {
+      checked_observed.parsed.as_ref().is_ok_and(|parsed| {
+        parsed
+          .get("dep")
+          .is_some_and(|dep| git_source_matches(&dep.git, None, Some("abc123")))
+      })
+    })
+    .map(drop)
+    .map_err(Box::new)
   }
 }

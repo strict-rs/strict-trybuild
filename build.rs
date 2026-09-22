@@ -26,36 +26,41 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  /// Directive write result and all emitted bytes.
+  type DirectiveOutput = (io::Result<()>, Vec<u8>);
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
 
   use super::*;
 
   #[test]
-  fn writes_the_complete_ordered_cargo_directive_stream() -> Result<(), TestFailure> {
+  fn writes_the_complete_ordered_cargo_directive_stream() -> Result<(), PredicateFailure<DirectiveOutput>> {
     let mut output = Vec::new();
-
-    ensure_ok_source(write_cargo_directives(&mut output), "the Cargo directive stream can be written")?;
-
-    ensure(
-      output == CARGO_DIRECTIVES,
-      "the build script preserves every Cargo directive and its order",
+    let written = write_cargo_directives(&mut output);
+    ensure_that(
+      (written, output),
+      "the build script writes every Cargo directive in order",
+      |observation| {
+        let checked_written = &observation.0;
+        let checked_output = &observation.1;
+        checked_written.is_ok() && checked_output == CARGO_DIRECTIVES
+      },
     )
+    .map(drop)
   }
 
   #[test]
-  fn propagates_cargo_directive_write_failures() -> Result<(), TestFailure> {
+  fn propagates_cargo_directive_write_failures() -> Result<(), PredicateFailure<io::Result<()>>> {
     let mut no_capacity = [];
-    let error = ensure_some(
-      write_cargo_directives(no_capacity.as_mut_slice()).err(),
-      "a rejected directive write must return its I/O error",
-    )?;
-
-    ensure(
-      error.kind() == io::ErrorKind::WriteZero,
-      "the build script preserves the directive writer's error kind",
+    ensure_that(
+      write_cargo_directives(no_capacity.as_mut_slice()),
+      "the rejected write retains its native WriteZero error",
+      |checked_outcome| {
+        checked_outcome
+          .as_ref()
+          .is_err_and(|error| error.kind() == io::ErrorKind::WriteZero)
+      },
     )
+    .map(drop)
   }
 }

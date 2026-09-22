@@ -186,6 +186,8 @@ fn poll(lockfile: &File, done: &AtomicBool) {
 
 #[cfg(test)]
 mod tests {
+  /// Acquisition outcomes after required releases, plus filesystem observations.
+  type LockLifecycle<const ACQUIRED: usize> = (TempDir, [Result<MetadataObservation>; ACQUIRED], MetadataObservation);
   use std::fs::FileTimes;
   use std::result::Result as StdResult;
   use std::sync::atomic::AtomicBool;
@@ -194,58 +196,117 @@ mod tests {
   use chrono::Utc;
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::*;
+  use crate::internal::test_support::TestResult;
+
+  /// Complete filesystem observation, including native absence or metadata errors.
+  type MetadataObservation = io::Result<fs::Metadata>;
+  /// Lockfile acquisition results, seed owners, and the opened-file observation.
+  type Acquisitions = (TempDir, PathBuf, [Option<File>; 3], [File; 2], Option<MetadataObservation>);
+  /// Waiting acquisition and the holder thread's native completion.
+  type WaitObservation = (TempDir, PathBuf, Option<File>, thread::Result<()>, Option<MetadataObservation>);
+  /// Refresh completion, timestamp observation, and the live stop signal.
+  type RefreshObservation = (
+    TempDir,
+    PathBuf,
+    thread::Result<()>,
+    MetadataObservation,
+    Option<io::Result<SystemTime>>,
+    SystemTime,
+    Arc<AtomicBool>,
+  );
+
+  /// Observe the lockfile while held, then release before the caller reacquires.
+  fn acquire_observe_release(path: &Path) -> Result<MetadataObservation> {
+    Lock::acquire(path).map(|lock| {
+      let held = fs::metadata(path);
+      drop(lock);
+      held
+    })
+  }
 
   fn set_modified(file: &File, modified: SystemTime) -> StdResult<(), TestFailure> {
     let times = FileTimes::new().set_modified(modified);
-    ensure_ok_source(file.set_times(times), "lockfile timestamp can be set")
+    file.set_times(times).map_err(|source| TestFailure::Io {
+      context: "lockfile timestamp can be set",
+      source,
+    })
   }
 
   #[test]
-  fn create_acquires_free_stale_and_future_lockfiles() -> StdResult<(), TestFailure> {
+  fn create_acquires_free_stale_and_future_lockfiles() -> TestResult<Acquisitions> {
     let fixture = TempDir::new("flock-create")?;
     let free = fixture.child("free.lock");
     let stale = fixture.child("stale.lock");
     let future = fixture.child("future.lock");
 
-    let free_lock = ensure_some(create(&free), "free lockfiles can be created")?;
-    let stale_lock = ensure_ok_source(File::create(&stale), "stale lockfile can be seeded")?;
-    let future_lock = ensure_ok_source(File::create(&future), "future lockfile can be seeded")?;
+    let free_lock = create(&free);
+    let stale_lock = File::create(&stale).map_err(|source| TestFailure::Io {
+      context: "stale lockfile can be seeded",
+      source,
+    })?;
+    let future_lock = File::create(&future).map_err(|source| TestFailure::Io {
+      context: "future lockfile can be seeded",
+      source,
+    })?;
     let now = SystemTime::from(Utc::now());
     let stale_time = now.checked_sub(Duration::from_secs(4)).unwrap_or(SystemTime::UNIX_EPOCH);
     let future_time = now.checked_add(Duration::from_hours(1)).unwrap_or(SystemTime::UNIX_EPOCH);
     set_modified(&stale_lock, stale_time)?;
     set_modified(&future_lock, future_time)?;
 
-    ensure_all(&[
-      (free.exists(), "new lockfiles are created on disk"),
-      (create(&stale).is_some(), "stale lockfiles are busted"),
-      (create(&future).is_some(), "future-dated lockfiles are busted"),
-      (free_lock.metadata().is_ok(), "created lockfiles remain open"),
-    ])
+    let stale_acquired = create(&stale);
+    let future_acquired = create(&future);
+    let metadata = free_lock.as_ref().map(File::metadata);
+    ensure_that(
+      (
+        fixture,
+        free,
+        [free_lock, stale_acquired, future_acquired],
+        [stale_lock, future_lock],
+        metadata,
+      ),
+      "free, stale, and future lockfiles can be acquired and remain open",
+      |observation| {
+        let checked_free = &observation.1;
+        let checked_locks = &observation.2;
+        let checked_metadata = &observation.4;
+
+        checked_free.exists() && checked_locks.iter().all(Option::is_some) && checked_metadata.as_ref().is_some_and(StdResult::is_ok)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn create_declines_uncreatable_lock_paths() -> StdResult<(), TestFailure> {
+  fn create_declines_uncreatable_lock_paths() -> TestResult<(TempDir, Option<File>)> {
     let fixture = TempDir::new("flock-missing")?;
     let missing_parent = fixture.child("missing").join("lock");
 
-    ensure(
-      create(&missing_parent).is_none(),
-      "file locking is skipped when the lockfile parent does not exist",
+    let acquired = create(&missing_parent);
+    ensure_that(
+      (fixture, acquired),
+      "file locking is skipped when its parent does not exist",
+      |observation| {
+        let checked_acquired = &observation.1;
+        checked_acquired.is_none()
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn create_waits_for_active_lock_release() -> StdResult<(), TestFailure> {
+  fn create_waits_for_active_lock_release() -> TestResult<WaitObservation> {
     let fixture = TempDir::new("flock-wait")?;
     let path = fixture.child("held.lock");
-    let held = ensure_ok_source(File::create(&path), "held lockfile can be seeded")?;
+    let held = File::create(&path).map_err(|source| TestFailure::Io {
+      context: "held lockfile can be seeded",
+      source,
+    })?;
     let release_path = path.clone();
     let release = thread::spawn(move || {
       thread::sleep(Duration::from_millis(200));
@@ -253,33 +314,61 @@ mod tests {
       let _removed = fs::remove_file(release_path);
     });
 
-    let acquired = ensure_some(create(&path), "waiting lock acquisition succeeds after release")?;
-    let release_finished = release.join().is_ok();
+    let acquired = create(&path);
+    let release_finished = release.join();
+    let metadata = acquired.as_ref().map(File::metadata);
+    ensure_that(
+      (fixture, path, acquired, release_finished, metadata),
+      "waiting acquisition recreates and owns the released lockfile",
+      |observation| {
+        let checked_path = &observation.1;
+        let checked_acquired = &observation.2;
+        let checked_release = &observation.3;
+        let checked_metadata = &observation.4;
 
-    ensure_all(&[
-      (release_finished, "the holder thread releases the lockfile"),
-      (path.exists(), "the waiting acquisition recreates the lockfile"),
-      (acquired.metadata().is_ok(), "the waiting acquisition owns an open lockfile"),
-    ])
+        checked_release.is_ok()
+          && checked_path.exists()
+          && checked_acquired.is_some()
+          && checked_metadata.as_ref().is_some_and(StdResult::is_ok)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn poll_stops_when_signalled() -> StdResult<(), TestFailure> {
+  fn poll_stops_when_signalled() -> TestResult<(TempDir, File, AtomicBool, MetadataObservation)> {
     let fixture = TempDir::new("flock-poll")?;
     let path = fixture.child("poll.lock");
-    let lockfile = ensure_ok_source(File::create(&path), "poll lockfile can be created")?;
+    let lockfile = File::create(&path).map_err(|source| TestFailure::Io {
+      context: "poll lockfile can be created",
+      source,
+    })?;
     let done = AtomicBool::new(true);
 
     poll(&lockfile, &done);
 
-    ensure(path.exists(), "poll leaves the lockfile in place when stopping")
+    let metadata = fs::metadata(&path);
+    ensure_that(
+      (fixture, lockfile, done, metadata),
+      "a signalled poll leaves the lockfile intact",
+      |observation| {
+        let checked_metadata = &observation.3;
+        checked_metadata.is_ok()
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn poll_refreshes_lockfile_until_signalled() -> StdResult<(), TestFailure> {
+  fn poll_refreshes_lockfile_until_signalled() -> TestResult<RefreshObservation> {
     let fixture = TempDir::new("flock-poll-refresh")?;
     let path = fixture.child("poll-refresh.lock");
-    let lockfile = ensure_ok_source(File::create(&path), "poll-refresh lockfile can be created")?;
+    let lockfile = File::create(&path).map_err(|source| TestFailure::Io {
+      context: "poll-refresh lockfile can be created",
+      source,
+    })?;
     let old_time = SystemTime::from(Utc::now())
       .checked_sub(Duration::from_secs(4))
       .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -290,84 +379,127 @@ mod tests {
 
     thread::sleep(Duration::from_millis(650));
     done.store(true, Ordering::Release);
-    let refresh_finished = refresh.join().is_ok();
-    let modified = ensure_ok_source(fs::metadata(&path), "refreshed lockfile metadata can be read")?.modified();
-    let refreshed = ensure_ok_source(modified, "refreshed lockfile mtime can be read")?;
+    let refresh_finished = refresh.join();
+    let metadata = fs::metadata(&path);
+    let refreshed = metadata.as_ref().ok().map(fs::Metadata::modified);
+    ensure_that(
+      (fixture, path, refresh_finished, metadata, refreshed, old_time, done),
+      "poll refreshes lockfile timestamps until signalled",
+      |observation| {
+        let checked_path = &observation.1;
+        let checked_refresh = &observation.2;
+        let checked_metadata = &observation.3;
+        let checked_refreshed = &observation.4;
+        let checked_old_time = observation.5;
 
-    ensure_all(&[
-      (refresh_finished, "the poll thread exits after it is signalled"),
-      (old_time < refreshed, "poll refreshes the lockfile mtime while active"),
-      (path.exists(), "poll keeps the lockfile in place while active"),
-    ])
+        checked_refresh.is_ok()
+          && checked_metadata.is_ok()
+          && checked_refreshed
+            .as_ref()
+            .is_some_and(|timestamp| timestamp.as_ref().is_ok_and(|value| checked_old_time < *value))
+          && checked_path.exists()
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[cfg(unix)]
   #[test]
-  fn poll_stops_when_timestamp_refresh_fails() -> StdResult<(), TestFailure> {
-    let lockfile = ensure_ok_source(File::open("/dev/null"), "unix null device can be opened")?;
+  fn poll_stops_when_timestamp_refresh_fails() -> TestResult<(File, io::Result<()>, AtomicBool)> {
+    let lockfile = File::open("/dev/null").map_err(|source| TestFailure::Io {
+      context: "unix null device can be opened",
+      source,
+    })?;
     let times = FileTimes::new().set_modified(SystemTime::from(Utc::now()));
-    let refresh_fails = lockfile.set_times(times).is_err();
-    let done = AtomicBool::new(!refresh_fails);
-
+    let refresh = lockfile.set_times(times);
+    let done = AtomicBool::new(refresh.is_ok());
     poll(&lockfile, &done);
-
-    if refresh_fails {
-      ensure(
-        !done.load(Ordering::Acquire),
-        "timestamp-refresh failures stop poll without mutating the signal",
-      )
-    } else {
-      ensure(
-        done.load(Ordering::Acquire),
-        "platforms that allow timestamp refreshes exit safely when pre-signalled",
-      )
-    }
+    ensure_that(
+      (lockfile, refresh, done),
+      "poll preserves the signal on timestamp failure and safely stops when pre-signalled",
+      |observation| {
+        let checked_refresh = &observation.1;
+        let checked_done = &observation.2;
+        checked_done.load(Ordering::Acquire) == checked_refresh.is_ok()
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn lock_acquire_removes_lockfile_on_drop() -> StdResult<(), TestFailure> {
+  fn lock_acquire_removes_lockfile_on_drop() -> TestResult<LockLifecycle<1>> {
     let fixture = TempDir::new("flock-acquire")?;
     let path = fixture.child("held.lock");
-    {
-      let _lock = ensure_ok_source(Lock::acquire(&path), "lock can be acquired")?;
-      ensure(path.exists(), "acquiring a lock creates the lockfile")?;
-    };
-
-    ensure(!path.exists(), "dropping the lock removes the lockfile")
+    let observed_acquisition = acquire_observe_release(&path);
+    let released = fs::metadata(&path);
+    ensure_that(
+      (fixture, [observed_acquisition], released),
+      "acquiring creates the lockfile and dropping removes it",
+      |observation| {
+        let acquisitions = &observation.1;
+        let released_metadata = &observation.2;
+        acquisitions
+          .iter()
+          .all(|acquisition| acquisition.as_ref().is_ok_and(StdResult::is_ok))
+          && released_metadata
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn lock_acquire_falls_back_when_lockfile_is_unavailable() -> StdResult<(), TestFailure> {
+  fn lock_acquire_falls_back_when_lockfile_is_unavailable() -> TestResult<LockLifecycle<1>> {
     let fixture = TempDir::new("flock-unavailable")?;
     let unavailable = fixture.child("missing").join("lock");
 
-    let lock = ensure_ok_source(
-      Lock::acquire(&unavailable),
-      "composite lock can fall back when the file-lock path is unavailable",
-    )?;
-    ensure(
-      !unavailable.exists(),
-      "falling back to the process mutex does not create the unavailable lockfile",
-    )?;
-    drop(lock);
-
-    ensure(
-      !unavailable.exists(),
-      "dropping the fallback lock leaves the unavailable path untouched",
+    let observed_acquisition = acquire_observe_release(&unavailable);
+    let released = fs::metadata(&unavailable);
+    ensure_that(
+      (fixture, [observed_acquisition], released),
+      "fallback acquisition and release leave the unavailable path untouched",
+      |observation| {
+        let acquisitions = &observation.1;
+        let released_metadata = &observation.2;
+        acquisitions.iter().all(|acquisition| {
+          acquisition
+            .as_ref()
+            .is_ok_and(|metadata| metadata.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
+        }) && released_metadata
+          .as_ref()
+          .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn lock_can_be_reacquired_after_drop() -> StdResult<(), TestFailure> {
+  fn lock_can_be_reacquired_after_drop() -> TestResult<LockLifecycle<2>> {
     let fixture = TempDir::new("flock-reacquire")?;
     let path = fixture.child("reacquired.lock");
-    let first = ensure_ok_source(Lock::acquire(&path), "first lock can be acquired")?;
-    ensure(path.exists(), "first acquisition creates the lockfile")?;
-    drop(first);
-    let second = ensure_ok_source(Lock::acquire(&path), "second lock can be acquired")?;
-    ensure(path.exists(), "second acquisition recreates the lockfile")?;
-    drop(second);
-
-    ensure(!path.exists(), "dropping the second lock removes the lockfile")
+    let first = acquire_observe_release(&path);
+    let second = acquire_observe_release(&path);
+    let released = fs::metadata(&path);
+    ensure_that(
+      (fixture, [first, second], released),
+      "both acquisitions create a lockfile and final release removes it",
+      |observation| {
+        let acquisitions = &observation.1;
+        let released_metadata = &observation.2;
+        acquisitions
+          .iter()
+          .all(|acquisition| acquisition.as_ref().is_ok_and(StdResult::is_ok))
+          && released_metadata
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 }

@@ -32,6 +32,7 @@ pub(in crate::internal) fn find() -> Option<Vec<String>> {
 ///
 /// Any underlying error converts into this, since detection is entirely
 /// best-effort.
+#[derive(Debug)]
 struct Ignored;
 
 impl<E: Error> From<E> for Ignored {
@@ -169,18 +170,23 @@ where
 
 #[cfg(test)]
 mod tests {
+  /// Invalid inputs retain their fixture workspaces and native parse failures.
+  type InvalidDetections<const FIXTURES: usize, const CASES: usize> = ([TempDir; FIXTURES], [FeatureDetection; CASES]);
+  /// Native feature detection outcome.
+  type FeatureDetection = Result<Vec<String>, Ignored>;
+  /// Detection and its temporary fingerprint workspace.
+  type FeatureObservation = (TempDir, FeatureDetection);
+
   use std::fs;
   use std::path::Path;
   use std::result::Result as StdResult;
 
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::*;
+  use crate::internal::test_support::TestResult;
 
   const HASH: &str = "-0123456789abcdef";
 
@@ -197,8 +203,14 @@ mod tests {
   }
 
   fn write_fingerprint(fingerprint: &Path, json_name: &str, body: &str) -> StdResult<(), TestFailure> {
-    ensure_ok_source(fs::create_dir_all(fingerprint), "fingerprint directory can be created")?;
-    ensure_ok_source(fs::write(fingerprint.join(json_name), body), "fingerprint JSON can be written")
+    fs::create_dir_all(fingerprint).map_err(|source| TestFailure::Io {
+      context: "fingerprint directory can be created",
+      source,
+    })?;
+    fs::write(fingerprint.join(json_name), body).map_err(|source| TestFailure::Io {
+      context: "fingerprint JSON can be written",
+      source,
+    })
   }
 
   fn write_features(root: &Path, package: &str, json_name: &str, body: &str) -> StdResult<(), TestFailure> {
@@ -211,7 +223,7 @@ mod tests {
   }
 
   #[test]
-  fn find_from_reads_features_from_the_matching_fingerprint() -> StdResult<(), TestFailure> {
+  fn find_from_reads_features_from_the_matching_fingerprint() -> TestResult<FeatureObservation> {
     let fixture = TempDir::new("features-success")?;
     write_features(
       fixture.path(),
@@ -220,38 +232,41 @@ mod tests {
       r#"{"features":"[\"diff\",\"serde\"]"}"#,
     )?;
 
-    let found = ensure_some(
-      find_from(binary_path(fixture.path(), HASH).as_os_str()).ok(),
-      "feature detection reads the matching fingerprint",
-    )?;
-
-    ensure_all(&[
-      (found == ["diff", "serde"], "feature detection parses the embedded feature list"),
-      (
-        binary_path(fixture.path(), HASH).ends_with(format!("test{HASH}")),
-        "the test fixture uses a cargo-style binary hash suffix",
-      ),
-    ])
+    let found = find_from(binary_path(fixture.path(), HASH).as_os_str());
+    ensure_that(
+      (fixture, found),
+      "feature discovery returns the expected layout's complete feature list",
+      |observation| {
+        let checked_found = &observation.1;
+        checked_found.as_ref().is_ok_and(|features| features == &["diff", "serde"])
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn find_from_falls_back_to_the_new_build_directory_layout() -> StdResult<(), TestFailure> {
+  fn find_from_falls_back_to_the_new_build_directory_layout() -> TestResult<FeatureObservation> {
     let fixture = TempDir::new("features-new-layout")?;
     write_new_features(fixture.path(), "trybuild.json", r#"{"features":"[\"new-layout\",\"serde\"]"}"#)?;
 
-    let found = ensure_some(
-      find_from(new_binary_path(fixture.path()).as_os_str()).ok(),
-      "feature detection falls back to the new Cargo layout",
-    )?;
-
-    ensure(
-      found == ["new-layout", "serde"],
-      "the new-layout fingerprint feature list is decoded",
+    let found = find_from(new_binary_path(fixture.path()).as_os_str());
+    ensure_that(
+      (fixture, found),
+      "feature discovery returns the expected layout's complete feature list",
+      |observation| {
+        let checked_found = &observation.1;
+        checked_found
+          .as_ref()
+          .is_ok_and(|features| features == &["new-layout", "serde"])
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn find_from_prefers_legacy_fingerprint_data_when_both_layouts_are_present() -> StdResult<(), TestFailure> {
+  fn find_from_prefers_legacy_fingerprint_data_when_both_layouts_are_present() -> TestResult<FeatureObservation> {
     let fixture = TempDir::new("features-legacy-first")?;
     let legacy_fingerprint = new_build_dir(fixture.path())
       .join(".fingerprint")
@@ -259,72 +274,92 @@ mod tests {
     write_fingerprint(&legacy_fingerprint, "legacy.json", r#"{"features":"[\"legacy\"]"}"#)?;
     write_new_features(fixture.path(), "new.json", r#"{"features":"[\"new\"]"}"#)?;
 
-    let found = ensure_some(
-      find_from(new_binary_path(fixture.path()).as_os_str()).ok(),
-      "feature detection reads one of the available layouts",
-    )?;
-
-    ensure(found == ["legacy"], "legacy fingerprint data wins while both layouts are available")
+    let found = find_from(new_binary_path(fixture.path()).as_os_str());
+    ensure_that(
+      (fixture, found),
+      "feature discovery returns the expected layout's complete feature list",
+      |observation| {
+        let checked_found = &observation.1;
+        checked_found.as_ref().is_ok_and(|features| features == &["legacy"])
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn find_from_rejects_non_cargo_hash_suffixes() -> StdResult<(), TestFailure> {
+  fn find_from_rejects_non_cargo_hash_suffixes() -> TestResult<InvalidDetections<1, 2>> {
     let fixture = TempDir::new("features-bad-hash")?;
 
-    ensure_all(&[
-      (
-        find_from(binary_path(fixture.path(), "-not-a-valid-hash").as_os_str()).is_err(),
-        "feature detection rejects non-hex binary suffixes",
-      ),
-      (
-        find_from(binary_path(fixture.path(), "0123456789abcdef").as_os_str()).is_err(),
-        "feature detection rejects suffixes without cargo's dash separator",
-      ),
-    ])
+    let outcomes = [
+      find_from(binary_path(fixture.path(), "-not-a-valid-hash").as_os_str()),
+      find_from(binary_path(fixture.path(), "0123456789abcdef").as_os_str()),
+    ];
+    ensure_that(
+      ([fixture], outcomes),
+      "invalid fingerprint layout or contents are rejected",
+      |observation| {
+        let checked_outcomes = &observation.1;
+        checked_outcomes.iter().all(Result::is_err)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn find_from_rejects_missing_or_ambiguous_fingerprint_layouts() -> StdResult<(), TestFailure> {
+  fn find_from_rejects_missing_or_ambiguous_fingerprint_layouts() -> TestResult<InvalidDetections<2, 2>> {
     let missing = TempDir::new("features-missing")?;
     let ambiguous = TempDir::new("features-ambiguous")?;
     write_features(ambiguous.path(), "first", "first.json", r#"{"features":"[]"}"#)?;
     write_features(ambiguous.path(), "second", "second.json", r#"{"features":"[]"}"#)?;
 
-    ensure_all(&[
-      (
-        find_from(binary_path(missing.path(), HASH).as_os_str()).is_err(),
-        "feature detection rejects a missing .fingerprint directory",
-      ),
-      (
-        find_from(binary_path(ambiguous.path(), HASH).as_os_str()).is_err(),
-        "feature detection rejects multiple matching fingerprint directories",
-      ),
-    ])
+    let outcomes = [
+      find_from(binary_path(missing.path(), HASH).as_os_str()),
+      find_from(binary_path(ambiguous.path(), HASH).as_os_str()),
+    ];
+    ensure_that(
+      ([missing, ambiguous], outcomes),
+      "invalid fingerprint layout or contents are rejected",
+      |observation| {
+        let checked_outcomes = &observation.1;
+        checked_outcomes.iter().all(Result::is_err)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn find_from_rejects_malformed_fingerprint_json() -> StdResult<(), TestFailure> {
+  fn find_from_rejects_malformed_fingerprint_json() -> TestResult<InvalidDetections<1, 1>> {
     let fixture = TempDir::new("features-malformed")?;
     write_features(fixture.path(), "trybuild", "trybuild.json", "{not json")?;
 
-    ensure(
-      find_from(binary_path(fixture.path(), HASH).as_os_str()).is_err(),
-      "feature detection rejects malformed fingerprint JSON",
+    let outcomes = [find_from(binary_path(fixture.path(), HASH).as_os_str())];
+    ensure_that(
+      ([fixture], outcomes),
+      "invalid fingerprint layout or contents are rejected",
+      |observation| {
+        let checked_outcomes = &observation.1;
+        checked_outcomes.iter().all(Result::is_err)
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn new_layout_rejects_missing_ambiguous_and_malformed_json() -> StdResult<(), TestFailure> {
+  fn new_layout_rejects_missing_ambiguous_and_malformed_json() -> TestResult<InvalidDetections<3, 3>> {
     let no_json = TempDir::new("features-new-no-json")?;
     let no_json_fingerprint = new_build_dir(no_json.path()).join("fingerprint");
-    ensure_ok_source(
-      fs::create_dir_all(no_json_fingerprint.join("directory.json")),
-      "json-named directory can be created",
-    )?;
-    ensure_ok_source(
-      fs::write(no_json_fingerprint.join("notes.txt"), "not fingerprint data"),
-      "non-json fingerprint noise can be written",
-    )?;
+    fs::create_dir_all(no_json_fingerprint.join("directory.json")).map_err(|source| TestFailure::Io {
+      context: "json-named directory can be created",
+      source,
+    })?;
+    fs::write(no_json_fingerprint.join("notes.txt"), "not fingerprint data").map_err(|source| TestFailure::Io {
+      context: "non-json fingerprint noise can be written",
+      source,
+    })?;
 
     let ambiguous = TempDir::new("features-new-ambiguous")?;
     write_new_features(ambiguous.path(), "first.json", r#"{"features":"[]"}"#)?;
@@ -333,67 +368,90 @@ mod tests {
     let malformed = TempDir::new("features-new-malformed")?;
     write_new_features(malformed.path(), "malformed.json", "{not json")?;
 
-    ensure_all(&[
-      (
-        find_from(new_binary_path(no_json.path()).as_os_str()).is_err(),
-        "new-layout feature detection rejects directories without a regular JSON file",
-      ),
-      (
-        find_from(new_binary_path(ambiguous.path()).as_os_str()).is_err(),
-        "new-layout feature detection rejects multiple JSON files",
-      ),
-      (
-        find_from(new_binary_path(malformed.path()).as_os_str()).is_err(),
-        "new-layout feature detection rejects malformed JSON",
-      ),
-    ])
+    let outcomes = [
+      find_from(new_binary_path(no_json.path()).as_os_str()),
+      find_from(new_binary_path(ambiguous.path()).as_os_str()),
+      find_from(new_binary_path(malformed.path()).as_os_str()),
+    ];
+    ensure_that(
+      ([no_json, ambiguous, malformed], outcomes),
+      "invalid fingerprint layout or contents are rejected",
+      |observation| {
+        let checked_outcomes = &observation.1;
+        checked_outcomes.iter().all(Result::is_err)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn new_layout_ignores_unrelated_entries_around_one_fingerprint() -> StdResult<(), TestFailure> {
+  fn new_layout_ignores_unrelated_entries_around_one_fingerprint() -> TestResult<FeatureObservation> {
     let fixture = TempDir::new("features-new-noise")?;
     let fingerprint = new_build_dir(fixture.path()).join("fingerprint");
     write_new_features(fixture.path(), "trybuild.json", r#"{"features":"[\"diff\"]"}"#)?;
-    ensure_ok_source(fs::write(fingerprint.join("notes.txt"), "noise"), "non-json file can be written")?;
-    ensure_ok_source(
-      fs::create_dir_all(fingerprint.join("directory.json")),
-      "json-named directory can be created",
-    )?;
+    fs::write(fingerprint.join("notes.txt"), "noise").map_err(|source| TestFailure::Io {
+      context: "non-json file can be written",
+      source,
+    })?;
+    fs::create_dir_all(fingerprint.join("directory.json")).map_err(|source| TestFailure::Io {
+      context: "json-named directory can be created",
+      source,
+    })?;
 
-    let found = ensure_some(
-      find_from(new_binary_path(fixture.path()).as_os_str()).ok(),
-      "new-layout feature detection ignores unrelated entries",
-    )?;
-
-    ensure(found == ["diff"], "the one regular JSON fingerprint remains authoritative")
+    let found = find_from(new_binary_path(fixture.path()).as_os_str());
+    ensure_that(
+      (fixture, found),
+      "feature discovery returns the expected layout's complete feature list",
+      |observation| {
+        let checked_found = &observation.1;
+        checked_found.as_ref().is_ok_and(|features| features == &["diff"])
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn find_from_ignores_nonmatching_fingerprint_noise() -> StdResult<(), TestFailure> {
+  fn find_from_ignores_nonmatching_fingerprint_noise() -> TestResult<FeatureObservation> {
     let fixture = TempDir::new("features-noise")?;
     let fingerprint = fixture.path().join("target/debug/.fingerprint");
     let matching = fingerprint.join(format!("trybuild{HASH}"));
-    ensure_ok_source(fs::create_dir_all(&matching), "matching fingerprint directory can be created")?;
-    ensure_ok_source(
-      fs::create_dir_all(fingerprint.join("trybuild-1111111111111111")),
-      "nonmatching fingerprint directory can be created",
-    )?;
-    ensure_ok_source(
-      fs::write(fingerprint.join(format!("file{HASH}")), ""),
-      "matching fingerprint files are ignored",
-    )?;
-    ensure_ok_source(fs::create_dir_all(matching.join("not-json.json")), "json directories are ignored")?;
-    ensure_ok_source(fs::write(matching.join("notes.txt"), ""), "non-json files are ignored")?;
-    ensure_ok_source(
-      fs::write(matching.join("trybuild.json"), r#"{"features":"[\"diff\"]"}"#),
-      "matching fingerprint JSON can be written",
-    )?;
+    fs::create_dir_all(&matching).map_err(|source| TestFailure::Io {
+      context: "matching fingerprint directory can be created",
+      source,
+    })?;
+    fs::create_dir_all(fingerprint.join("trybuild-1111111111111111")).map_err(|source| TestFailure::Io {
+      context: "nonmatching fingerprint directory can be created",
+      source,
+    })?;
+    fs::write(fingerprint.join(format!("file{HASH}")), "").map_err(|source| TestFailure::Io {
+      context: "matching fingerprint files are ignored",
+      source,
+    })?;
+    fs::create_dir_all(matching.join("not-json.json")).map_err(|source| TestFailure::Io {
+      context: "json directories are ignored",
+      source,
+    })?;
+    fs::write(matching.join("notes.txt"), "").map_err(|source| TestFailure::Io {
+      context: "non-json files are ignored",
+      source,
+    })?;
+    fs::write(matching.join("trybuild.json"), r#"{"features":"[\"diff\"]"}"#).map_err(|source| TestFailure::Io {
+      context: "matching fingerprint JSON can be written",
+      source,
+    })?;
 
-    let found = ensure_some(
-      find_from(binary_path(fixture.path(), HASH).as_os_str()).ok(),
-      "feature detection ignores unrelated fingerprint entries",
-    )?;
-
-    ensure(found == ["diff"], "feature detection keeps the single matching fingerprint JSON")
+    let found = find_from(binary_path(fixture.path(), HASH).as_os_str());
+    ensure_that(
+      (fixture, found),
+      "feature discovery returns the expected layout's complete feature list",
+      |observation| {
+        let checked_found = &observation.1;
+        checked_found.as_ref().is_ok_and(|features| features == &["diff"])
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 }

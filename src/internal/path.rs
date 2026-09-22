@@ -54,7 +54,7 @@ macro_rules! tokenize_path {
 /// path first makes those keys stable regardless of how rustc happened to spell
 /// the path. If canonicalization fails (for instance the file no longer exists)
 /// the original path is retained so lookups still work.
-#[derive(Eq, PartialEq, Ord, PartialOrd, Clone)]
+#[derive(Eq, PartialEq, Ord, PartialOrd, Clone, Debug)]
 pub(in crate::internal) struct CanonicalPath(PathBuf);
 
 impl CanonicalPath {
@@ -68,44 +68,49 @@ impl CanonicalPath {
 mod tests {
   use std::fs;
 
+  use strict_test_support::ComparisonFailure;
   use strict_test_support::TempDir;
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_that;
 
   use super::*;
+  use crate::internal::test_support::TestResult;
 
   #[test]
-  fn test_path_macro() -> Result<(), TestFailure> {
+  fn test_path_macro() -> Result<(), ComparisonFailure<PathBuf, PathBuf>> {
     struct Project {
       dir: PathBuf,
     }
-
     let project = Project {
       dir: PathBuf::from("../target/tests"),
     };
-
-    let cargo_dir = path!(project.dir / ".cargo" / "config.toml");
-    ensure(
-      cargo_dir.as_path() == Path::new("../target/tests/.cargo/config.toml"),
+    ensure_eq(
+      path!(project.dir / ".cargo" / "config.toml"),
+      PathBuf::from("../target/tests/.cargo/config.toml"),
       "path! builds the expected cargo config path",
-    )?;
-    Ok(())
+    )
+    .map(drop)
   }
 
   #[test]
-  fn canonical_path_resolves_existing_paths_and_falls_back_for_missing() -> Result<(), TestFailure> {
+  fn canonical_path_resolves_existing_paths_and_falls_back_for_missing() -> TestResult<(TempDir, CanonicalPath, CanonicalPath, PathBuf)> {
     let fixture = TempDir::new("canonical-path")?;
     let source = fixture.child("source.rs");
-    ensure_ok_source(fs::write(&source, "fn main() {}\n"), "source fixture can be written")?;
+    fs::write(&source, "fn main() {}\n")?;
     let existing = CanonicalPath::new(&source);
     let missing_path = fixture.child("missing.rs");
     let missing = CanonicalPath::new(&missing_path);
-
-    ensure_all(&[
-      (existing.0.is_absolute(), "existing paths are canonicalized to an absolute path"),
-      (missing.0 == missing_path, "missing paths fall back to the original spelling"),
-    ])
+    ensure_that(
+      (fixture, existing, missing, missing_path),
+      "existing paths canonicalize and missing paths retain their spelling",
+      |observation| {
+        let checked_existing = &observation.1;
+        let checked_missing = &observation.2;
+        let checked_missing_path = &observation.3;
+        checked_existing.0.is_absolute() && checked_missing.0 == *checked_missing_path
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 }

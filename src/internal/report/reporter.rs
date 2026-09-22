@@ -134,25 +134,24 @@ where
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure_eq;
-  use strict_test_support::ensure_ok_source;
+  use std::string::FromUtf8Error;
+
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
   use termcolor::NoColor;
 
   use super::*;
 
   #[test]
-  fn injected_stream_captures_rendered_output() -> Result<(), TestFailure> {
+  fn injected_stream_captures_rendered_output() -> Result<(), PredicateFailure<Result<String, FromUtf8Error>>> {
     let mut reporter = Reporter::from_stream(NoColor::new(Vec::new()));
-
     reporter.bold_color(Color::Red);
     reporter.emitln(format_args!("hello"));
-
-    let stream = reporter.into_stream();
-    let output = ensure_ok_source(
-      String::from_utf8(stream.into_inner()),
-      "captured reporter output remains valid UTF-8",
-    )?;
-    ensure_eq(&output.as_str(), &"hello\n", "reporter writes through the injected stream")
+    ensure_that(
+      String::from_utf8(reporter.into_stream().into_inner()),
+      "reporter writes valid UTF-8 through the injected stream",
+      |checked_output| checked_output.as_ref().is_ok_and(|text| text == "hello\n"),
+    )
+    .map(drop)
   }
 }

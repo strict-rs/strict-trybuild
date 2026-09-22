@@ -8,55 +8,77 @@
 mod tests {
   use std::fs;
   use std::path::Path;
+  use std::path::PathBuf;
 
   use strict_standard::EnvironmentChange;
   use strict_standard::ProcessRequest;
-  use strict_test_support::Expect;
+  use strict_test_support::CapturedBinary;
+  use strict_test_support::PredicateFailure;
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
   use strict_test_support::capture_ignored_test_with;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_expectations;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
+
+  /// Temporary projects, child captures, and the generated lockfile location.
+  type ForeignObservations = ([TempDir; 3], [Result<CapturedBinary, TestFailure>; 3], PathBuf);
+
+  /// Fixture setup and native captured outcomes remain distinct failures.
+  #[derive(Debug, thiserror::Error)]
+  enum ForeignError {
+    #[error(transparent)]
+    Fixture(#[from] TestFailure),
+    #[error(transparent)]
+    Observation(#[from] Box<PredicateFailure<ForeignObservations>>),
+  }
+
+  /// Complete report or setup failure from an isolated foreign crate.
+  type ChildResult = Result<(), Box<PredicateFailure<Result<trybuild::Report, trybuild::TryBuildError>>>>;
 
   fn write_foreign_crate(root: &Path, package: &str, lib_rs: &str) -> Result<(), TestFailure> {
-    ensure_ok_source(fs::create_dir_all(root.join("src")), "foreign crate src directory can be created")?;
-    ensure_ok_source(
-      fs::create_dir_all(root.join("tests").join("ui")),
-      "foreign crate ui directory can be created",
-    )?;
-    ensure_ok_source(
-      fs::write(
-        root.join("Cargo.toml"),
-        format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n"),
-      ),
-      "foreign crate manifest can be written",
-    )?;
-    ensure_ok_source(
-      fs::write(root.join("src").join("lib.rs"), lib_rs),
-      "foreign crate lib can be written",
-    )?;
-    ensure_ok_source(
-      fs::write(root.join("tests").join("ui").join("pass.rs"), "fn main() {}\n"),
-      "foreign crate pass fixture can be written",
+    fs::create_dir_all(root.join("src")).map_err(|source| TestFailure::Io {
+      context: "foreign crate src directory can be created",
+      source,
+    })?;
+    fs::create_dir_all(root.join("tests").join("ui")).map_err(|source| TestFailure::Io {
+      context: "foreign crate ui directory can be created",
+      source,
+    })?;
+    fs::write(
+      root.join("Cargo.toml"),
+      format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n"),
     )
+    .map_err(|source| TestFailure::Io {
+      context: "foreign crate manifest can be written",
+      source,
+    })?;
+    fs::write(root.join("src").join("lib.rs"), lib_rs).map_err(|source| TestFailure::Io {
+      context: "foreign crate lib can be written",
+      source,
+    })?;
+    fs::write(root.join("tests").join("ui").join("pass.rs"), "fn main() {}\n").map_err(|source| TestFailure::Io {
+      context: "foreign crate pass fixture can be written",
+      source,
+    })
   }
 
   /// Writes a minimal library crate used as an external path dependency.
   fn write_path_dependency(root: &Path, package: &str, lib_rs: &str) -> Result<(), TestFailure> {
-    ensure_ok_source(fs::create_dir_all(root.join("src")), "path dependency src directory can be created")?;
-    ensure_ok_source(
-      fs::write(
-        root.join("Cargo.toml"),
-        format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n"),
-      ),
-      "path dependency manifest can be written",
-    )?;
-    ensure_ok_source(
-      fs::write(root.join("src").join("lib.rs"), lib_rs),
-      "path dependency library can be written",
+    fs::create_dir_all(root.join("src")).map_err(|source| TestFailure::Io {
+      context: "path dependency src directory can be created",
+      source,
+    })?;
+    fs::write(
+      root.join("Cargo.toml"),
+      format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n"),
     )
+    .map_err(|source| TestFailure::Io {
+      context: "path dependency manifest can be written",
+      source,
+    })?;
+    fs::write(root.join("src").join("lib.rs"), lib_rs).map_err(|source| TestFailure::Io {
+      context: "path dependency library can be written",
+      source,
+    })
   }
 
   /// Point one ignored child invocation at its synthetic foreign crate and
@@ -76,14 +98,14 @@ mod tests {
   }
 
   #[test]
-  fn try_run_sets_up_foreign_projects_and_normalizes_nested_path_dependencies() -> Result<(), TestFailure> {
+  fn try_run_sets_up_foreign_projects_and_normalizes_nested_path_dependencies() -> Result<(), ForeignError> {
     let lock_crate = TempDir::new("foreign-lock")?;
     write_foreign_crate(lock_crate.path(), "trybuild-foreign-lock", "pub fn value() -> u8 { 1 }\n")?;
     let lock_target = lock_crate.child("target-root");
     let generated_lockfile = lock_target.join("tests/trybuild/trybuild-foreign-lock/Cargo.lock");
     let lockfile_child = capture_ignored_test_with("tests::lockfile_generation_child", |request| {
       configure_foreign_child(request, lock_crate.path(), &lock_target);
-    })?;
+    });
 
     let broken_crate = TempDir::new("foreign-broken")?;
     write_foreign_crate(
@@ -94,7 +116,7 @@ mod tests {
     let broken_target = broken_crate.child("target-root");
     let dependency_child = capture_ignored_test_with("tests::dependency_build_failure_child", |request| {
       configure_foreign_child(request, broken_crate.path(), &broken_target);
-    })?;
+    });
 
     let path_fixture = TempDir::new("foreign-nested-path-deps")?;
     let path_crate = path_fixture.child("project");
@@ -103,144 +125,130 @@ mod tests {
     let nested_dependency = parent_dependency.join("nested");
     write_path_dependency(&parent_dependency, "parent_dep", "pub fn parent() {}\n")?;
     write_path_dependency(&nested_dependency, "nested_dev", "pub fn need_u8(_: u8) {}\n")?;
-    ensure_ok_source(
-      fs::write(
-        path_crate.join("Cargo.toml"),
-        concat!(
-          "[package]\n",
-          "name = \"trybuild-foreign-path-deps\"\n",
-          "version = \"0.0.0\"\n",
-          "edition = \"2024\"\n\n",
-          "[workspace]\n\n",
-          "[dev-dependencies]\n",
-          "parent_dep = { path = \"../deps/parent\" }\n",
-          "nested_dev = { path = \"../deps/parent/nested\" }\n",
-        ),
+    fs::write(
+      path_crate.join("Cargo.toml"),
+      concat!(
+        "[package]\n",
+        "name = \"trybuild-foreign-path-deps\"\n",
+        "version = \"0.0.0\"\n",
+        "edition = \"2024\"\n\n",
+        "[workspace]\n\n",
+        "[dev-dependencies]\n",
+        "parent_dep = { path = \"../deps/parent\" }\n",
+        "nested_dev = { path = \"../deps/parent/nested\" }\n",
       ),
-      "foreign nested-dependency manifest can be written",
-    )?;
-    ensure_ok_source(
-      fs::write(
-        path_crate.join("tests").join("ui").join("nested.rs"),
-        "fn main() { nested_dev::need_u8(\"wrong\"); }\n",
-      ),
-      "nested dependency compile-fail fixture can be written",
-    )?;
-    ensure_ok_source(
-      fs::write(path_crate.join("tests").join("ui").join("nested.stderr"), "error: stale snapshot\n"),
-      "stale nested dependency snapshot can be written",
-    )?;
+    )
+    .map_err(|source| TestFailure::Io {
+      context: "foreign nested-dependency manifest can be written",
+      source,
+    })?;
+    fs::write(
+      path_crate.join("tests").join("ui").join("nested.rs"),
+      "fn main() { nested_dev::need_u8(\"wrong\"); }\n",
+    )
+    .map_err(|source| TestFailure::Io {
+      context: "nested dependency compile-fail fixture can be written",
+      source,
+    })?;
+    fs::write(path_crate.join("tests").join("ui").join("nested.stderr"), "error: stale snapshot\n").map_err(|source| TestFailure::Io {
+      context: "stale nested dependency snapshot can be written",
+      source,
+    })?;
     let path_target = path_fixture.child("target-root");
     let path_dependency_child = capture_ignored_test_with("tests::nested_dev_path_dependency_child", |request| {
       configure_foreign_child(request, &path_crate, &path_target);
-    })?;
+    });
 
-    ensure_all(&[
+    ensure_that(
       (
-        lockfile_child.status.success(),
-        "foreign lockfile-generation child completed its assertions",
+        [lock_crate, broken_crate, path_fixture],
+        [lockfile_child, dependency_child, path_dependency_child],
+        generated_lockfile,
       ),
-      (
-        dependency_child.status.success(),
-        "foreign dependency-failure child completed its assertions",
-      ),
-      (
-        path_dependency_child.status.success(),
-        "foreign nested-path-dependency child completed its assertions",
-      ),
-      (
-        generated_lockfile.exists(),
-        "a foreign crate without Cargo.lock gets a generated-project lockfile",
-      ),
-      (lockfile_child.stderr.is_empty(), "successful try_run child stays terminal-free"),
-      (
-        dependency_child.stderr.is_empty(),
-        "dependency-failure try_run child stays terminal-free",
-      ),
-      (
-        path_dependency_child.stderr.is_empty(),
-        "nested-path-dependency try_run child stays terminal-free",
-      ),
-    ])
+      "foreign project setup, dependency errors, and normalized diagnostics stay terminal-free",
+      |observation| {
+        let checked_captures = &observation.1;
+        let checked_lockfile = &observation.2;
+
+        checked_lockfile.exists()
+          && checked_captures.iter().all(|result| {
+            result
+              .as_ref()
+              .is_ok_and(|capture| capture.output.status.success() && capture.output.stderr.is_empty())
+          })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(Into::into)
   }
 
   #[test]
   #[ignore = "driven by try_run_sets_up_foreign_projects_and_normalizes_nested_path_dependencies via capture_ignored_test_with"]
-  fn lockfile_generation_child() -> Result<(), TestFailure> {
+  fn lockfile_generation_child() -> ChildResult {
     let mut cases = trybuild::TestCases::new();
     cases.pass("tests/ui/pass.rs");
 
-    let report = ensure_ok_source(
+    ensure_that(
       cases.try_run(trybuild::Update::Verify),
-      "foreign crate try_run completes setup and execution",
-    )?;
-    let case = ensure_some(report.cases.first(), "foreign pass fixture is reported")?;
-
-    ensure_all(&[
-      (report.cases.len() == 1, "foreign try_run reports the one registered fixture"),
-      (
-        matches!(case.outcome, Ok(trybuild::Outcome::Passed(_))),
-        "the foreign pass fixture compiles and runs",
-      ),
-    ])
+      "lockfile generation child",
+      |checked_outcome| {
+        checked_outcome.as_ref().is_ok_and(|report| {
+          matches!(report.cases.as_slice(), [case]
+        if matches!(case.outcome, Ok(trybuild::Outcome::Passed(_))))
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
   #[ignore = "driven by try_run_sets_up_foreign_projects_and_normalizes_nested_path_dependencies via capture_ignored_test_with"]
-  fn dependency_build_failure_child() -> Result<(), TestFailure> {
+  fn dependency_build_failure_child() -> ChildResult {
     let mut cases = trybuild::TestCases::new();
     cases.pass("tests/ui/pass.rs");
 
-    let error = ensure_some(
-      cases.try_run(trybuild::Update::Verify).err(),
-      "broken foreign dependencies fail during setup",
-    )?;
-    ensure_expectations(&format!("{error}"), &[Expect::Present(
-      "cargo failed to build the generated project's dependencies",
-      "dependency build failures carry their setup context",
-    )])?;
-    ensure_all(&[(
-      matches!(error, trybuild::TryBuildError::Build(trybuild::BuildError::DependencyBuild(_))),
-      "broken foreign crates return the dependency-build error variant",
-    )])
+    ensure_that(
+      cases.try_run(trybuild::Update::Verify),
+      "dependency build failure child",
+      |checked_outcome| {
+        matches!(
+          checked_outcome,
+          &Err(trybuild::TryBuildError::Build(trybuild::BuildError::DependencyBuild(_)))
+        ) && checked_outcome.as_ref().is_err_and(|error| {
+          error
+            .to_string()
+            .contains("cargo failed to build the generated project's dependencies")
+        })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
   #[ignore = "driven by try_run_sets_up_foreign_projects_and_normalizes_nested_path_dependencies via capture_ignored_test_with"]
-  fn nested_dev_path_dependency_child() -> Result<(), TestFailure> {
+  fn nested_dev_path_dependency_child() -> ChildResult {
     let mut cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/nested.rs");
 
-    let report = ensure_ok_source(
+    ensure_that(
       cases.try_run(trybuild::Update::Verify),
-      "nested dev path dependency case completes compilation",
-    )?;
-    let actual_diagnostic = report
-      .cases
-      .first()
-      .and_then(|case| case.outcome.as_ref().err())
-      .and_then(|error| {
-        if let trybuild::TryBuildError::Diagnostics(trybuild::DiagnosticsError::Mismatch(ref detail)) = *error {
-          Some(detail.actual.as_str())
-        } else {
-          None
-        }
-      });
-    let actual = ensure_some(actual_diagnostic, "the stale snapshot exposes the normalized actual diagnostic")?;
-
-    ensure_all(&[
-      (
-        actual.contains("$NESTED_DEV/src/lib.rs"),
-        "the nested dev dependency owns its compiler location",
-      ),
-      (
-        !actual.contains("$PARENT_DEP/nested/src/lib.rs"),
-        "the shorter parent dependency does not capture the nested location",
-      ),
-      (
-        !actual.contains("/deps/parent/nested"),
-        "the absolute nested dependency path does not leak into the typed diagnostic",
-      ),
-    ])
+      "nested dev path dependency child",
+      |outcome| {
+        let diagnostic = outcome
+          .as_ref()
+          .ok()
+          .and_then(|report| report.cases.first())
+          .map(|case| &case.outcome);
+        matches!(diagnostic, Some(&Err(trybuild::TryBuildError::Diagnostics(trybuild::DiagnosticsError::Mismatch(ref detail))))
+        if detail.actual.contains("$NESTED_DEV/src/lib.rs")
+          && !detail.actual.contains("$PARENT_DEP/nested/src/lib.rs")
+          && !detail.actual.contains("/deps/parent/nested"))
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
   }
 }

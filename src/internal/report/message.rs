@@ -397,17 +397,39 @@ where
 mod tests {
   use std::ffi::OsString;
   use std::path::PathBuf;
+  use std::string::FromUtf8Error;
+  use std::vec::IntoIter;
 
+  use strict_test_support::CheckBatch;
+  use strict_test_support::CheckBatchFailure;
   use strict_test_support::Expect;
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ResultFailure;
+  use strict_test_support::SubstringFailure;
   use strict_test_support::ensure_expectations;
-  use strict_test_support::ensure_ok_source;
+  use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_that;
   use termcolor::NoColor;
 
   use super::*;
   use crate::internal::build::CompileFailure;
   use crate::internal::sys::SysError;
+  use crate::internal::test_support::TestResult;
+
+  /// Native expectation batch retaining its owned rendering and iterator.
+  type RenderedChecks = (String, CheckBatch<Expect<&'static str>, IntoIter<Expect<&'static str>>>);
+  /// Complete first failure, accepted expectations, and unattempted remainder.
+  type RenderedFailure = CheckBatchFailure<Expect<&'static str>, SubstringFailure<String, &'static str>, IntoIter<Expect<&'static str>>>;
+
+  /// Rendering setup and assertion failures retain their native payloads.
+  #[derive(Debug, thiserror::Error)]
+  enum RenderError {
+    /// The writer produced invalid UTF-8.
+    #[error(transparent)]
+    Utf8(#[from] ResultFailure<FromUtf8Error>),
+    /// A rendering expectation failed.
+    #[error(transparent)]
+    Expectations(#[from] Box<RenderedFailure>),
+  }
 
   const PASS_RENDER: &str = "ok|WARNINGS:|warning payload|STDOUT:|stdout payload|STDERR:|stderr payload";
   const ERROR_RENDER: &str = "Expected test case to fail to compile, but it succeeded.|build stdout|compiler diagnostics|Test case failed \
@@ -416,19 +438,19 @@ mod tests {
   const SNAPSHOT_RENDER: &str = "wip|NOTE|snapshot output|wip/case.stderr|tests/ui/case.stderr";
   const RUNNER_RENDER: &str = "There are no trybuild tests enabled yet.|ERROR|unrecognized value of TRYBUILD";
 
-  fn rendered(write: impl FnOnce(&mut Reporter<NoColor<Vec<u8>>>)) -> Result<String, TestFailure> {
+  fn rendered(write: impl FnOnce(&mut Reporter<NoColor<Vec<u8>>>)) -> Result<String, RenderError> {
     let mut reporter = Reporter::from_stream(NoColor::new(Vec::new()));
     write(&mut reporter);
     let stream = reporter.into_stream();
-    ensure_ok_source(String::from_utf8(stream.into_inner()), "rendered report output remains valid UTF-8")
+    ensure_ok(String::from_utf8(stream.into_inner()), "rendered report output remains valid UTF-8").map_err(Into::into)
   }
 
-  fn ensure_rendered(text: &str, needles: &'static str, context: &'static str) -> Result<(), TestFailure> {
+  fn ensure_rendered(text: String, needles: &'static str, context: &'static str) -> Result<RenderedChecks, RenderError> {
     let expectations = needles
       .split('|')
       .map(|needle| Expect::Present(needle, context))
       .collect::<Vec<_>>();
-    ensure_expectations(text, &expectations)
+    ensure_expectations(text, expectations).map_err(Box::new).map_err(Into::into)
   }
 
   fn empty_pass() -> Outcome {
@@ -440,7 +462,7 @@ mod tests {
   }
 
   #[test]
-  fn render_case_includes_expected_labels_for_mixed_suites() -> Result<(), TestFailure> {
+  fn render_case_includes_expected_labels_for_mixed_suites() -> Result<(), RenderError> {
     let pass = CaseReport {
       path:     PathBuf::from("tests/ui/pass.rs"),
       expected: Expected::Pass,
@@ -458,14 +480,15 @@ mod tests {
     })?;
 
     ensure_rendered(
-      text.as_str(),
+      text,
       "tests/ui/pass.rs|[should pass]|tests/ui/fail.rs|[should fail to compile]|ok",
       "case render includes source names, expected labels, and pass status",
     )
+    .map(drop)
   }
 
   #[test]
-  fn render_snapshot_write_outcomes_include_paths_and_contents() -> Result<(), TestFailure> {
+  fn render_snapshot_write_outcomes_include_paths_and_contents() -> Result<(), RenderError> {
     let wip_path = PathBuf::from("wip/case.stderr");
     let stderr_path = PathBuf::from("tests/ui/case.stderr");
     let wip = WipDetail {
@@ -483,29 +506,26 @@ mod tests {
     })?;
 
     ensure_rendered(
-      text.as_str(),
+      text,
       SNAPSHOT_RENDER,
       "snapshot write renders include destination paths and contents",
     )
+    .map(drop)
   }
 
   #[test]
-  fn render_setup_and_no_test_messages() -> Result<(), TestFailure> {
+  fn render_setup_and_no_test_messages() -> Result<(), RenderError> {
     let error = SysError::UpdateVar(OsString::from("later")).into();
     let text = rendered(|reporter| {
       render_no_tests(reporter);
       render_setup_fail(reporter, &error);
     })?;
 
-    ensure_rendered(
-      text.as_str(),
-      RUNNER_RENDER,
-      "setup and no-test renders include their user-facing messages",
-    )
+    ensure_rendered(text, RUNNER_RENDER, "setup and no-test renders include their user-facing messages").map(drop)
   }
 
   #[test]
-  fn render_pass_includes_warnings_and_captured_streams() -> Result<(), TestFailure> {
+  fn render_pass_includes_warnings_and_captured_streams() -> Result<(), RenderError> {
     let detail = PassDetail {
       stdout:   "stdout payload\n".to_owned(),
       stderr:   "stderr payload\n".to_owned(),
@@ -513,11 +533,11 @@ mod tests {
     };
     let text = rendered(|reporter| render_pass(reporter, &detail))?;
 
-    ensure_rendered(text.as_str(), PASS_RENDER, "passing cases include status, warnings, and streams")
+    ensure_rendered(text, PASS_RENDER, "passing cases include status, warnings, and streams").map(drop)
   }
 
   #[test]
-  fn render_error_dispatches_rich_failure_details() -> Result<(), TestFailure> {
+  fn render_error_dispatches_rich_failure_details() -> Result<(), RenderError> {
     let text = rendered(|reporter| {
       let unexpected = DiagnosticsError::ShouldNotHaveCompiled(Box::new(UnexpectedSuccess {
         stdout:   "build stdout\n".to_owned(),
@@ -541,15 +561,11 @@ mod tests {
       render_error(reporter, &run_failed);
     })?;
 
-    ensure_rendered(
-      text.as_str(),
-      ERROR_RENDER,
-      "rich error render includes all selected failure details",
-    )
+    ensure_rendered(text, ERROR_RENDER, "rich error render includes all selected failure details").map(drop)
   }
 
   #[test]
-  fn render_error_handles_fallback_and_runtime_without_output() -> Result<(), TestFailure> {
+  fn render_error_handles_fallback_and_runtime_without_output() -> Result<(), RenderError> {
     let text = rendered(|reporter| {
       let fallback = SysError::UpdateVar(OsString::from("later")).into();
       render_error(reporter, &fallback);
@@ -564,38 +580,40 @@ mod tests {
     })?;
 
     ensure_rendered(
-      text.as_str(),
+      text,
       "unrecognized value of TRYBUILD|Execution of the test case was unsuccessful but there was no output.",
       "fallback and quiet runtime errors render their messages",
     )
+    .map(drop)
   }
 
   #[test]
-  fn mismatch_render_includes_both_sides_and_blessing_advice() -> Result<(), TestFailure> {
+  fn mismatch_render_includes_both_sides_and_blessing_advice() -> Result<(), RenderError> {
     let text = rendered(|reporter| mismatch(reporter, "expected text\n", "actual text\n"))?;
 
-    ensure_rendered(text.as_str(), MISMATCH_RENDER, "mismatch render includes sides and blessing advice")
+    ensure_rendered(text, MISMATCH_RENDER, "mismatch render includes sides and blessing advice").map(drop)
   }
 
   #[test]
-  fn compute_diff_skips_unhelpful_terminal_modes() -> Result<(), TestFailure> {
-    ensure(
-      compute_diff(None, "expected\n", "actual\n").is_none(),
-      "unset TERM skips diff computation",
-    )?;
-    ensure(
-      compute_diff(Some(OsStr::new("dumb")), "expected\n", "actual\n").is_none(),
-      "dumb TERM skips diff computation",
-    )?;
+  fn compute_diff_skips_unhelpful_terminal_modes() -> TestResult<[Option<Diff<'static>>; 3]> {
+    let absent = compute_diff(None, "expected\n", "actual\n");
+    let dumb = compute_diff(Some(OsStr::new("dumb")), "expected\n", "actual\n");
     let helpful = compute_diff(
       Some(OsStr::new("xterm-256color")),
       "prefix same X suffix same\n",
       "prefix same Y suffix same\n",
     );
-    #[cfg(all(feature = "diff", not(windows)))]
-    ensure(helpful.is_some(), "useful terminals enable diff computation")?;
-    #[cfg(any(not(feature = "diff"), windows))]
-    ensure(helpful.is_none(), "the inert diff backend does not compute diffs")?;
-    Ok(())
+    ensure_that(
+      [absent, dumb, helpful],
+      "terminal modes and the selected backend control diff computation",
+      |observations| {
+        observations
+          .iter()
+          .zip([false, false, cfg!(all(feature = "diff", not(windows)))])
+          .all(|(outcome, expected)| outcome.is_some() == expected)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 }

@@ -98,49 +98,42 @@ impl Debug for TestCases {
 
 #[cfg(test)]
 mod tests {
-  use std::path::Path;
-
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_that;
 
   use super::*;
 
   #[test]
-  fn default_matches_new_and_registrations_preserve_order() -> Result<(), TestFailure> {
+  fn default_matches_new_and_registrations_preserve_order() -> Result<(), PredicateFailure<(TestCases, TestCases)>> {
     let empty = TestCases::default();
     let mut cases = TestCases::new();
-
     cases.pass("tests/ui/pass.rs");
     cases.compile_fail("tests/ui/fail.rs");
-    let pass = ensure_some(cases.tests.first(), "pass registration is present")?;
-    let compile_fail = ensure_some(cases.tests.get(1), "compile-fail registration is present")?;
+    ensure_that(
+      (empty, cases),
+      "registrations preserve order, paths, and expected outcomes",
+      |observation| {
+        let checked_empty = &observation.0;
+        let checked_cases = &observation.1;
 
-    ensure_all(&[
-      (empty.tests.is_empty(), "default creates an empty test collection"),
-      (cases.tests.len() == 2, "registrations append test cases"),
-      (pass.path == Path::new("tests/ui/pass.rs"), "pass registrations preserve their path"),
-      (
-        compile_fail.path == Path::new("tests/ui/fail.rs"),
-        "compile-fail registrations preserve their path",
-      ),
-      (
-        format!("{:?}", pass.expected) == "Pass",
-        "pass registrations preserve their expected outcome",
-      ),
-      (
-        format!("{:?}", compile_fail.expected) == "CompileFail",
-        "compile-fail registrations preserve their expected outcome",
-      ),
-    ])
+        checked_empty.tests.is_empty()
+          && matches!(checked_cases.tests.as_slice(), [pass, compile_fail]
+        if pass.path == Path::new("tests/ui/pass.rs") && matches!(pass.expected, Expected::Pass)
+        && compile_fail.path == Path::new("tests/ui/fail.rs") && matches!(compile_fail.expected, Expected::CompileFail))
+      },
+    )
+    .map(drop)
   }
 
   #[test]
-  fn debug_output_stays_non_exhaustive() -> Result<(), TestFailure> {
-    let debug = format!("{:?}", TestCases::new());
-    strict_test_support::ensure(
-      debug == "TestCases { .. }",
+  fn debug_output_stays_non_exhaustive() -> Result<(), ComparisonFailure<String, &'static str>> {
+    ensure_eq(
+      format!("{:?}", TestCases::new()),
+      "TestCases { .. }",
       "TestCases debug output hides private registration details",
     )
+    .map(drop)
   }
 }

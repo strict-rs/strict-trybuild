@@ -143,6 +143,7 @@ pub(in crate::internal) fn diagnostics(output: &str, context: &Context<'_>) -> V
 
 /// The set of normalized renderings of one diagnostic — one per `Normalization`
 /// step — any of which a saved snapshot may legitimately match.
+#[derive(Debug)]
 pub(in crate::internal) struct Variations {
   /// One normalized string per normalization step, in declaration order.
   variations: [String; Normalization::ALL.len()],

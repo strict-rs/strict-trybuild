@@ -16,7 +16,7 @@ use strict_standard::ProcessExecutor;
 use strict_standard::ProcessOutput;
 use strict_standard::ProcessRequest;
 use strict_standard::SystemEffects;
-use target_triple::TARGET;
+use target_tuple::TARGET;
 
 use crate::internal::build::BuildError;
 use crate::internal::build::BuildOutput;
@@ -31,7 +31,7 @@ use crate::internal::sys::SysError;
 use crate::internal::sys::directory::Directory;
 
 /// The subset of `cargo metadata --format-version=1` output trybuild reads.
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 pub(in crate::internal) struct Metadata {
   /// The workspace's target directory.
   pub target_directory: Directory,
@@ -42,7 +42,7 @@ pub(in crate::internal) struct Metadata {
 }
 
 /// The subset of a single package's `cargo metadata` entry trybuild reads.
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 pub(in crate::internal) struct PackageMetadata {
   /// The package name.
   pub name:          String,
@@ -53,7 +53,7 @@ pub(in crate::internal) struct PackageMetadata {
 }
 
 /// One build target of a package, reduced to the field trybuild inspects.
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 pub(in crate::internal) struct BuildTarget {
   /// The target's crate types, e.g. `["lib"]` or `["bin"]`.
   pub crate_types: Vec<String>,
@@ -483,6 +483,16 @@ fn target() -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+  /// Native outputs from every build entrypoint and their workspace.
+  type EntrypointObservations = (TempDir, [Result<ProcessOutput>; 3]);
+  use crate::internal::build::json::ParsedOutputs;
+  /// Dependency preparation and its complete recorded requests.
+  type DependencyObservation = (TempDir, Project, Result<()>, Vec<ProcessRequest>);
+  /// Build output and its recorded request.
+  type BuildObservation = (TempDir, Result<ProcessOutput>, Vec<ProcessRequest>);
+  /// Failed preparation and the observed request boundary.
+  type FailedPreparation = (TempDir, Result<()>, Vec<ProcessRequest>);
+
   use std::collections::BTreeMap as Map;
   use std::fs;
   use std::path::PathBuf;
@@ -491,10 +501,7 @@ mod tests {
   use strict_test_support::RecordingEffects;
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
   use strict_test_support::process_output;
 
   use super::*;
@@ -509,6 +516,16 @@ mod tests {
   use crate::internal::project::manifest::Manifest;
   use crate::internal::project::manifest::Package;
   use crate::internal::sys::env::Update;
+  use crate::internal::test_support::TestResult;
+
+  /// Completed build, its parsed artifacts, and optional direct execution.
+  type ExecutableObservation = (TempDir, Result<ProcessOutput>, Option<ParsedOutputs>, Option<Result<ProcessOutput>>);
+  /// Complete request grammar and native process output.
+  type SingleBuildObservation = (TempDir, Project, Result<ProcessOutput>, Vec<ProcessRequest>, Vec<OsString>);
+  /// One keep-going preparation scenario with every emitted request.
+  type PreparationObservation = (Project, Result<()>, Vec<ProcessRequest>, KeepGoing);
+  /// Run and metadata operations with their shared project and request sequence.
+  type RunMetadataObservation = (TempDir, Project, Result<ProcessOutput>, Result<Metadata>, Vec<ProcessRequest>);
 
   fn project(fixture: &TempDir, project_name: &str, selected: Selected, features: Option<Vec<String>>) -> Project {
     Project {
@@ -556,69 +573,37 @@ mod tests {
 
   /// Verify the shared generated-project working directory and deterministic
   /// environment without reusing the production configurator.
-  fn ensure_project_process_context(request: &ProcessRequest, project: &Project) -> StdResult<(), TestFailure> {
-    let target_dir = ensure_some(
-      request.environment.first(),
-      "the first environment change must select the target directory",
-    )?;
-    let removed_rustflags = ensure_some(
-      request.environment.get(1),
-      "the second environment change must remove inherited Rust flags",
-    )?;
-    let incremental = ensure_some(
-      request.environment.get(2),
-      "the third environment change must disable incremental compilation",
-    )?;
-
-    ensure_all(&[
-      (
-        request.current_dir.as_deref() == Some(project.dir.as_ref()),
-        "project processes must execute inside the generated project",
-      ),
-      (
-        request.environment.len() == 3,
-        "project processes must emit exactly the deterministic project environment",
-      ),
-      (
-        target_dir
-          == &EnvironmentChange::Set {
+  fn project_process_context_matches(request: &ProcessRequest, project: &Project) -> bool {
+    request.current_dir.as_deref() == Some(project.dir.as_ref())
+      && request.environment
+        == [
+          EnvironmentChange::Set {
             name:  "CARGO_TARGET_DIR".into(),
             value: path!(project.target_dir / "tests" / "trybuild").into_os_string(),
           },
-        "project processes must isolate generated artifacts under trybuild's target directory",
-      ),
-      (
-        removed_rustflags
-          == &EnvironmentChange::Remove {
+          EnvironmentChange::Remove {
             name: "RUSTFLAGS".into()
           },
-        "project processes must remove inherited Rust flags after encoding them in Cargo config",
-      ),
-      (
-        incremental
-          == &EnvironmentChange::Set {
+          EnvironmentChange::Set {
             name:  "CARGO_INCREMENTAL".into(),
             value: "0".into(),
           },
-        "project processes must disable incremental compilation",
-      ),
-    ])
-  }
-
-  /// Verify that a child-process status was returned as observable trybuild
-  /// data instead of being converted into an execution error.
-  fn ensure_observed_status(output: &ProcessOutput, expected: i32, context: &'static str) -> StdResult<(), TestFailure> {
-    ensure(output.status.code() == Some(expected), context)
+        ]
   }
 
   fn write_project(project: &Project, main_rs: &str) -> StdResult<(), TestFailure> {
-    ensure_ok_source(fs::create_dir_all(project.dir.as_ref()), "project dir can be created")?;
-    ensure_ok_source(fs::create_dir_all(project.workspace.as_ref()), "workspace dir can be created")?;
-    ensure_ok_source(
-      fs::write(
-        project.dir.join("Cargo.toml"),
-        format!(
-          r#"[package]
+    fs::create_dir_all(project.dir.as_ref()).map_err(|source| TestFailure::Io {
+      context: "project dir can be created",
+      source,
+    })?;
+    fs::create_dir_all(project.workspace.as_ref()).map_err(|source| TestFailure::Io {
+      context: "workspace dir can be created",
+      source,
+    })?;
+    fs::write(
+      project.dir.join("Cargo.toml"),
+      format!(
+        r#"[package]
 name = "fixture"
 version = "0.0.0"
 edition = "2024"
@@ -630,216 +615,256 @@ extra = []
 name = "{}"
 path = "main.rs"
 "#,
-          project.name
-        ),
+        project.name
       ),
-      "project manifest can be written",
-    )?;
-    ensure_ok_source(fs::write(project.dir.join("main.rs"), main_rs), "project main can be written")
+    )
+    .map_err(|source| TestFailure::Io {
+      context: "project manifest can be written",
+      source,
+    })?;
+    fs::write(project.dir.join("main.rs"), main_rs).map_err(|source| TestFailure::Io {
+      context: "project main can be written",
+      source,
+    })
   }
 
   /// Create a dependency-preparation project with both directory roots and a
   /// workspace lockfile, leaving each test to specialize the destination state.
   fn dependency_project_with_workspace_lockfile(fixture: &TempDir, contents: &str) -> StdResult<Project, TestFailure> {
     let project = project(fixture, "demo-tests", Selected::CompileFailOnly, None);
-    ensure_ok_source(
-      fs::create_dir_all(project.workspace.as_ref()),
-      "the workspace fixture directory must exist",
-    )?;
-    ensure_ok_source(
-      fs::create_dir_all(project.dir.as_ref()),
-      "the generated project fixture directory must exist",
-    )?;
-    ensure_ok_source(
-      fs::write(project.workspace.join("Cargo.lock"), contents),
-      "the workspace lockfile fixture must exist",
-    )?;
+    fs::create_dir_all(project.workspace.as_ref()).map_err(|source| TestFailure::Io {
+      context: "the workspace fixture directory must exist",
+      source,
+    })?;
+    fs::create_dir_all(project.dir.as_ref()).map_err(|source| TestFailure::Io {
+      context: "the generated project fixture directory must exist",
+      source,
+    })?;
+    fs::write(project.workspace.join("Cargo.lock"), contents).map_err(|source| TestFailure::Io {
+      context: "the workspace lockfile fixture must exist",
+      source,
+    })?;
     Ok(project)
   }
 
   #[test]
-  fn manifest_dir_from_uses_the_env_value_when_present() -> StdResult<(), TestFailure> {
+  fn manifest_dir_from_uses_the_env_value_when_present() -> TestResult<(TempDir, error::Result<Directory>)> {
     let fixture = TempDir::new("manifest-env")?;
-    let found = ensure_ok_source(
-      manifest_dir_from(Some(fixture.path().to_path_buf().into_os_string())),
-      "manifest dir resolves from the injected env value",
-    )?;
-
-    ensure(
-      found.as_ref() == Directory::new(fixture.path()).as_ref(),
-      "injected CARGO_MANIFEST_DIR is used directly",
+    let found = manifest_dir_from(Some(fixture.path().to_path_buf().into_os_string()));
+    ensure_that(
+      (fixture, found),
+      "manifest dir from uses the env value when present",
+      |observation| {
+        let checked_fixture = &observation.0;
+        let checked_found = &observation.1;
+        checked_found
+          .as_ref()
+          .is_ok_and(|resolved_found| resolved_found.as_ref() == checked_fixture.path())
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn manifest_dir_from_walks_from_current_dir_when_env_is_absent() -> StdResult<(), TestFailure> {
-    let found = ensure_ok_source(
+  fn manifest_dir_from_walks_from_current_dir_when_env_is_absent() -> TestResult<error::Result<Directory>> {
+    ensure_that(
       manifest_dir_from(None),
-      "manifest dir falls back to walking from the current directory",
-    )?;
-
-    ensure(found.join("Cargo.toml").exists(), "the fallback manifest dir contains Cargo.toml")
+      "manifest discovery walks from the current directory",
+      |checked_found| checked_found.as_ref().is_ok_and(|dir| dir.join("Cargo.toml").exists()),
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn find_manifest_dir_walks_up_to_the_nearest_manifest() -> StdResult<(), TestFailure> {
+  fn find_manifest_dir_walks_up_to_the_nearest_manifest() -> TestResult<(TempDir, error::Result<Directory>)> {
     let fixture = TempDir::new("manifest-walk")?;
     let nested = fixture.child("nested/deeper");
-    ensure_ok_source(fs::create_dir_all(&nested), "nested fixture directory can be created")?;
-    ensure_ok_source(
-      fs::write(fixture.child("Cargo.toml"), "[package]\nname = \"fixture\"\n"),
-      "fixture manifest can be written",
-    )?;
+    fs::create_dir_all(&nested).map_err(|source| TestFailure::Io {
+      context: "nested fixture directory can be created",
+      source,
+    })?;
+    fs::write(fixture.child("Cargo.toml"), "[package]\nname = \"fixture\"\n").map_err(|source| TestFailure::Io {
+      context: "fixture manifest can be written",
+      source,
+    })?;
 
-    let found = ensure_ok_source(
-      find_manifest_dir(Directory::new(&nested)),
-      "manifest dir walk finds the nearest Cargo.toml",
-    )?;
-
-    ensure(
-      found.as_ref() == Directory::new(fixture.path()).as_ref(),
-      "manifest dir walk returns the ancestor containing Cargo.toml",
+    let found = find_manifest_dir(Directory::new(&nested));
+    ensure_that(
+      (fixture, found),
+      "find manifest dir walks up to the nearest manifest",
+      |observation| {
+        let checked_fixture = &observation.0;
+        let checked_found = &observation.1;
+        checked_found
+          .as_ref()
+          .is_ok_and(|resolved_found| resolved_found.as_ref() == checked_fixture.path())
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn find_manifest_dir_errors_when_no_manifest_exists() -> StdResult<(), TestFailure> {
+  fn find_manifest_dir_errors_when_no_manifest_exists() -> TestResult<(TempDir, error::Result<Directory>)> {
     let fixture = TempDir::new("manifest-missing")?;
 
-    ensure_all(&[
-      (
-        find_manifest_dir(Directory::new(fixture.path())).is_err(),
-        "manifest dir walk reports an error when no Cargo.toml is found",
-      ),
-      (
-        !fixture.child("Cargo.toml").exists(),
-        "the missing-manifest fixture stays free of Cargo.toml",
-      ),
-    ])
+    let found = find_manifest_dir(Directory::new(fixture.path()));
+    ensure_that((fixture, found), "missing manifests return a discovery error", |observation| {
+      let checked_fixture = &observation.0;
+      let checked_found = &observation.1;
+      checked_found.is_err() && !checked_fixture.child("Cargo.toml").exists()
+    })
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn build_dependencies_generates_lockfile_and_records_keep_going() -> StdResult<(), TestFailure> {
+  fn build_dependencies_generates_lockfile_and_records_keep_going() -> TestResult<(TempDir, Project, Result<()>)> {
     let fixture = TempDir::new("build-dependencies")?;
     let mut project = project(&fixture, "demo-tests", Selected::CompileFailOnly, Some(vec!["extra".to_owned()]));
     write_project(&project, "fn main() {}\n")?;
 
-    let result = build_dependencies(&mut project);
-
-    ensure_all(&[
-      (result.is_ok(), "dependency build succeeds for a tiny generated project"),
-      (
-        project.dir.join("Cargo.lock").exists(),
-        "missing workspace lockfiles are regenerated inside the generated project",
-      ),
-      (
-        project.keep_going == KeepGoing::Yes,
-        "modern cargo support for --keep-going is recorded",
-      ),
-    ])
+    let outcome = build_dependencies(&mut project);
+    ensure_that(
+      (fixture, project, outcome),
+      "build dependencies generates lockfile and records keep going",
+      |observation| {
+        let checked_project = &observation.1;
+        let checked_outcome = &observation.2;
+        checked_outcome.is_ok() && checked_project.dir.join("Cargo.lock").exists() && checked_project.keep_going == KeepGoing::Yes
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn build_dependencies_reports_dependency_build_errors() -> StdResult<(), TestFailure> {
+  fn build_dependencies_reports_dependency_build_errors() -> TestResult<(TempDir, Project, Result<()>)> {
     let fixture = TempDir::new("build-dependencies-error")?;
     let mut project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
     write_project(&project, "compile_error!(\"dependency build failed\");\n")?;
 
-    ensure(
-      build_dependencies(&mut project).is_err(),
-      "dependency build failures are captured as data",
+    let outcome = build_dependencies(&mut project);
+    ensure_that(
+      (fixture, project, outcome),
+      "build dependencies reports dependency build errors",
+      |observation| {
+        let checked_outcome = &observation.2;
+        checked_outcome.is_err()
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn build_dependencies_ignores_non_missing_workspace_lockfile_errors() -> StdResult<(), TestFailure> {
+  fn build_dependencies_ignores_non_missing_workspace_lockfile_errors() -> TestResult<(TempDir, Project, Result<()>)> {
     let fixture = TempDir::new("build-dependencies-lock-error")?;
     let mut project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
     write_project(&project, "fn main() {}\n")?;
     let workspace_file = fixture.child("workspace-file");
-    ensure_ok_source(fs::write(&workspace_file, ""), "workspace-file fixture can be written")?;
+    fs::write(&workspace_file, "").map_err(|source| TestFailure::Io {
+      context: "workspace-file fixture can be written",
+      source,
+    })?;
     project.workspace = Directory::new(workspace_file);
 
-    ensure(
-      build_dependencies(&mut project).is_ok(),
-      "non-missing lockfile open errors are ignored in favor of the cargo build result",
+    let outcome = build_dependencies(&mut project);
+    ensure_that(
+      (fixture, project, outcome),
+      "build dependencies ignores non missing workspace lockfile errors",
+      |observation| {
+        let checked_outcome = &observation.2;
+        checked_outcome.is_ok()
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn dependency_preparation_continues_when_the_destination_lockfile_cannot_be_seeded() -> StdResult<(), TestFailure> {
+  fn dependency_preparation_continues_when_the_destination_lockfile_cannot_be_seeded() -> TestResult<DependencyObservation> {
     let fixture = TempDir::new("dependency-lock-destination")?;
     let mut project = dependency_project_with_workspace_lockfile(&fixture, "workspace lockfile")?;
-    ensure_ok_source(
-      fs::create_dir_all(project.dir.join("Cargo.lock")),
-      "a directory collision must make the destination lockfile uncreatable",
-    )?;
+    fs::create_dir_all(project.dir.join("Cargo.lock")).map_err(|source| TestFailure::Io {
+      context: "a directory collision must make the destination lockfile uncreatable",
+      source,
+    })?;
     let recorder = RecordingEffects::default();
     recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
     recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
     recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
     let cargo = recording_cargo(&recorder, None);
 
-    ensure_ok_source(
-      build_dependencies_with(&cargo, &mut project),
-      "dependency preparation must defer an unseedable destination lockfile to Cargo",
-    )?;
-
-    ensure_all(&[
-      (
-        project.dir.join("Cargo.lock").is_dir(),
-        "best-effort lockfile seeding must preserve the colliding directory",
-      ),
-      (
-        recorder.process_requests().len() == 3,
-        "an unseedable lockfile must not skip dependency build, keep-going probing, or cleanup",
-      ),
-    ])
+    let outcome = build_dependencies_with(&cargo, &mut project);
+    let requests = recorder.process_requests();
+    ensure_that(
+      (fixture, project, outcome, requests),
+      "unseedable lockfiles defer to Cargo without skipping preparation",
+      |observation| {
+        let checked_project = &observation.1;
+        let checked_outcome = &observation.2;
+        let checked_requests = &observation.3;
+        checked_outcome.is_ok() && checked_project.dir.join("Cargo.lock").is_dir() && checked_requests.len() == 3
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn run_test_falls_back_to_cargo_run_when_executable_is_absent() -> StdResult<(), TestFailure> {
+  fn run_test_falls_back_to_cargo_run_when_executable_is_absent() -> TestResult<(TempDir, Result<ProcessOutput>)> {
     let fixture = TempDir::new("run-test-cargo")?;
     let project = project(&fixture, "demo-tests", Selected::PassOnly, None);
     write_project(&project, "fn main() { println!(\"fallback\"); }\n")?;
 
-    let output = ensure_ok_source(
-      run_test(&project, &Name("demo-tests".to_owned()), None),
-      "cargo-run fallback succeeds for a tiny generated project",
-    )?;
+    let output = run_test(&project, &Name("demo-tests".to_owned()), None);
+    ensure_that(
+      (fixture, output),
+      "Cargo fallback runs the fixture and captures stdout",
+      |observation| {
+        let checked_outcome = &observation.1;
 
-    ensure_all(&[
-      (output.status.success(), "cargo-run fallback exits successfully"),
-      (
-        String::from_utf8_lossy(&output.stdout).contains("fallback"),
-        "cargo-run fallback captures stdout",
-      ),
-    ])
+        checked_outcome
+          .as_ref()
+          .is_ok_and(|completed| completed.status.success() && String::from_utf8_lossy(&completed.stdout).contains("fallback"))
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn build_entrypoints_capture_single_and_batched_json_output() -> StdResult<(), TestFailure> {
+  fn build_entrypoints_capture_single_and_batched_json_output() -> TestResult<EntrypointObservations> {
     let fixture = TempDir::new("build-entrypoints")?;
     let compile_only = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
     write_project(&compile_only, "fn main() {}\n")?;
     let pass_build = project(&fixture, "demo-tests", Selected::PassOnly, None);
 
-    let single = ensure_ok_source(
+    let outcomes = [
       build_test(&compile_only, &Name("demo-tests".to_owned())),
-      "single-test build entrypoint succeeds",
-    )?;
-    let batched_check = ensure_ok_source(build_all_tests(&compile_only), "batched compile-fail build entrypoint succeeds")?;
-    let batched_build = ensure_ok_source(build_all_tests(&pass_build), "batched pass-test build entrypoint succeeds")?;
+      build_all_tests(&compile_only),
+      build_all_tests(&pass_build),
+    ];
+    ensure_that(
+      (fixture, outcomes),
+      "single and batched entrypoints return successful build outputs",
+      |observation| {
+        let checked_outcomes = &observation.1;
 
-    ensure_all(&[
-      (single.status.success(), "single-test build exits successfully"),
-      (batched_check.status.success(), "batched compile-fail check exits successfully"),
-      (batched_build.status.success(), "batched pass-test build exits successfully"),
-    ])
+        checked_outcomes
+          .iter()
+          .all(|outcome| outcome.as_ref().is_ok_and(|output| output.status.success()))
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn run_test_executes_the_artifact_reported_by_a_completed_build() -> StdResult<(), TestFailure> {
+  fn run_test_executes_the_artifact_reported_by_a_completed_build() -> TestResult<ExecutableObservation> {
     let fixture = TempDir::new("run-test-executable")?;
     let project = project(&fixture, "demo-tests", Selected::PassOnly, None);
     write_project(&project, "fn main() { println!(\"direct\"); }\n")?;
@@ -853,50 +878,48 @@ path = "main.rs"
     let mut path_map = Map::new();
     let _previous = path_map.insert(source_path.clone(), (&name, &case));
 
-    let build_output = ensure_ok_source(
-      build_test(&project, &name),
-      "the fixture executable can be produced by a completed Cargo build",
-    )?;
-    ensure(
-      build_output.status.success(),
-      "the Cargo build that publishes the executable fixture must succeed",
-    )?;
-    let parsed = parse_cargo_json(&project, &build_output.stdout, &path_map);
-    let executable = ensure_some(
-      parsed.executables.get(&source_path),
-      "the completed Cargo build must report its published executable path",
-    )?;
+    let build_output = build_test(&project, &name);
+    let parsed = build_output
+      .as_ref()
+      .ok()
+      .map(|output| parse_cargo_json(&project, &output.stdout, &path_map));
+    let output = parsed
+      .as_ref()
+      .and_then(|decoded| decoded.executables.get(&source_path))
+      .map(|executable| run_test(&project, &name, Some(executable)));
+    ensure_that(
+      (fixture, build_output, parsed, output),
+      "a completed build publishes the executable that runs directly with captured output",
+      |observation| {
+        let checked_build_output = &observation.1;
+        let checked_parsed = &observation.2;
+        let checked_output = &observation.3;
 
-    let output = ensure_ok_source(
-      run_test(&project, &name, Some(executable)),
-      "the executable reported after Cargo exits is runnable",
-    )?;
-
-    ensure_all(&[
-      (output.status.success(), "reported executable exits successfully"),
-      (
-        String::from_utf8_lossy(&output.stdout) == "direct\n",
-        "reported executable output is captured directly",
-      ),
-    ])
+        checked_build_output
+          .as_ref()
+          .is_ok_and(|resolved_output| resolved_output.status.success())
+          && checked_parsed.is_some()
+          && checked_output.as_ref().is_some_and(|result| {
+            result
+              .as_ref()
+              .is_ok_and(|completed| completed.status.success() && completed.stdout == b"direct\n")
+          })
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn single_build_plans_the_exact_cargo_request() -> StdResult<(), TestFailure> {
+  fn single_build_plans_the_exact_cargo_request() -> TestResult<SingleBuildObservation> {
     let fixture = TempDir::new("single-build-request")?;
     let project = project(&fixture, "demo-tests", Selected::CompileFailOnly, Some(vec!["extra".to_owned()]));
     let recorder = RecordingEffects::default();
     recorder.queue_process_result(Ok(process_output(0, b"json".to_vec(), Vec::new())?));
     let cargo = recording_cargo(&recorder, Some(OsString::from("-C instrument-coverage")));
 
-    let output = ensure_ok_source(
-      build_test_with(&cargo, &project, &Name("case-name".to_owned())),
-      "the single build must return the scripted process outcome",
-    )?;
-    let request = ensure_some(
-      recorder.process_requests().into_iter().next(),
-      "the single build must execute one process request",
-    )?;
+    let output = build_test_with(&cargo, &project, &Name("case-name".to_owned()));
+    let requests = recorder.process_requests();
     let rustflags = rustflags::toml_from(Some(OsString::from("-C instrument-coverage")), &["--diagnostic-width=140"]);
     let mut expected_arguments = vec![
       OsString::from("--offline"),
@@ -915,97 +938,98 @@ path = "main.rs"
       OsString::from("--color=never"),
       OsString::from("--message-format=json"),
     ]);
-    ensure_project_process_context(&request, &project)?;
+    ensure_that(
+      (fixture, project, output, requests, expected_arguments),
+      "single-build requests preserve context, exact Cargo grammar, and captured output",
+      |observation| {
+        let checked_project = &observation.1;
+        let checked_output = &observation.2;
+        let checked_requests = &observation.3;
+        let checked_expected_arguments = &observation.4;
 
-    ensure_all(&[
-      (output.stdout == b"json", "the process outcome bytes must be returned unchanged"),
-      (
-        recorder.process_requests().len() == 1,
-        "a single diagnostic build must execute exactly one request",
-      ),
-      (
-        request.program == "cargo-fixture",
-        "single-build planning must select the injected Cargo program",
-      ),
-      (
-        request.arguments == expected_arguments,
-        "single-build planning must preserve the complete Cargo argument grammar and order",
-      ),
-      (
-        request.stdout == OutputPolicy::Capture,
-        "single-build planning must capture standard output",
-      ),
-      (
-        request.stderr == OutputPolicy::Capture,
-        "single-build planning must capture standard error",
-      ),
-    ])
+        checked_output
+          .as_ref()
+          .is_ok_and(|resolved_output| resolved_output.stdout == b"json")
+          && matches!(checked_requests.as_slice(), [request] if project_process_context_matches(request, checked_project)
+          && request.program == "cargo-fixture" && request.arguments == *checked_expected_arguments
+          && request.stdout == OutputPolicy::Capture && request.stderr == OutputPolicy::Capture)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn batched_build_keeps_nonzero_status_as_trybuild_data() -> StdResult<(), TestFailure> {
+  fn batched_build_keeps_nonzero_status_as_trybuild_data() -> TestResult<BuildObservation> {
     let fixture = TempDir::new("batched-build-request")?;
     let project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
     let recorder = RecordingEffects::default();
     recorder.queue_process_result(Ok(process_output(101, b"compiler-json".to_vec(), b"compiler-stderr".to_vec())?));
     let cargo = recording_cargo(&recorder, None);
 
-    let output = ensure_ok_source(
-      build_all_tests_with(&cargo, &project),
-      "a compiler failure status must remain an observed process outcome",
-    )?;
-    let request = ensure_some(
-      recorder.process_requests().into_iter().next(),
-      "the batched build must execute one process request",
-    )?;
+    let output = build_all_tests_with(&cargo, &project);
+    let requests = recorder.process_requests();
+    ensure_that(
+      (fixture, output, requests),
+      "batched builds retain nonzero compiler status and the all-bins keep-going grammar",
+      |observation| {
+        let checked_output = &observation.1;
+        let checked_requests = &observation.2;
 
-    ensure_observed_status(&output, 101, "strict-standard must not interpret Cargo's compiler-failure status")?;
-    ensure_all(&[
-      (
-        request.arguments.iter().any(|argument| argument == "--bins"),
-        "the batched grammar must select all bins",
-      ),
-      (
-        request.arguments.iter().any(|argument| argument == "--keep-going"),
-        "the batched grammar must retain compilation after an individual bin fails",
-      ),
-      (
-        request.arguments.iter().all(|argument| argument != "--bin"),
-        "the batched grammar must not select one named bin",
-      ),
-    ])
+        checked_output
+          .as_ref()
+          .is_ok_and(|resolved_output| resolved_output.status.code() == Some(101))
+          && matches!(checked_requests.as_slice(), [request] if request.arguments.iter().any(|argument| argument == "--bins")
+          && request.arguments.iter().any(|argument| argument == "--keep-going")
+          && request.arguments.iter().all(|argument| argument != "--bin"))
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn dependency_preparation_stops_after_a_terminal_build_failure() -> StdResult<(), TestFailure> {
+  fn dependency_preparation_stops_after_a_terminal_build_failure() -> TestResult<FailedPreparation> {
     let fixture = TempDir::new("dependency-terminal-failure")?;
     let mut project = dependency_project_with_workspace_lockfile(&fixture, "")?;
     let recorder = RecordingEffects::default();
     recorder.queue_process_result(Ok(process_output(101, Vec::new(), b"dependency failed".to_vec())?));
     let cargo = recording_cargo(&recorder, None);
 
-    ensure(
-      build_dependencies_with(&cargo, &mut project).is_err(),
-      "a failed dependency build must terminate preparation",
-    )?;
-    ensure(
-      recorder.process_requests().len() == 1,
-      "keep-going probing and cleanup must not run after terminal dependency failure",
+    let outcome = build_dependencies_with(&cargo, &mut project);
+    let requests = recorder.process_requests();
+    ensure_that(
+      (fixture, outcome, requests),
+      "terminal dependency failures stop keep-going probing and cleanup",
+      |observation| {
+        let checked_outcome = &observation.1;
+        let checked_requests = &observation.2;
+        checked_outcome.is_err() && checked_requests.len() == 1
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn dependency_preparation_interprets_keep_going_in_both_directions() -> StdResult<(), TestFailure> {
+  fn dependency_preparation_interprets_keep_going_in_both_directions() -> TestResult<(TempDir, Vec<PreparationObservation>)> {
     let fixture = TempDir::new("dependency-keep-going")?;
     let workspace = fixture.child("workspace");
     let generated = fixture.child("project");
-    ensure_ok_source(fs::create_dir_all(&workspace), "the workspace fixture directory must exist")?;
-    ensure_ok_source(
-      fs::write(workspace.join("Cargo.lock"), ""),
-      "the workspace lockfile must suppress lockfile generation",
-    )?;
-    ensure_ok_source(fs::create_dir_all(&generated), "the generated project directory must exist")?;
+    fs::create_dir_all(&workspace).map_err(|source| TestFailure::Io {
+      context: "the workspace fixture directory must exist",
+      source,
+    })?;
+    fs::write(workspace.join("Cargo.lock"), "").map_err(|source| TestFailure::Io {
+      context: "the workspace lockfile must suppress lockfile generation",
+      source,
+    })?;
+    fs::create_dir_all(&generated).map_err(|source| TestFailure::Io {
+      context: "the generated project directory must exist",
+      source,
+    })?;
 
+    let mut observations = Vec::new();
     for (probe_code, expected) in [(0, KeepGoing::Yes), (1, KeepGoing::No)] {
       let mut project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
       let recorder = RecordingEffects::default();
@@ -1013,40 +1037,32 @@ path = "main.rs"
       recorder.queue_process_result(Ok(process_output(probe_code, Vec::new(), Vec::new())?));
       recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
       let cargo = recording_cargo(&recorder, None);
-
-      ensure_ok_source(
-        build_dependencies_with(&cargo, &mut project),
-        "scripted dependency preparation must complete",
-      )?;
-      let requests = recorder.process_requests();
-      let probe = ensure_some(requests.get(1), "the second request must be the keep-going probe")?;
-      let clean = ensure_some(requests.get(2), "the third request must be the suite-level clean")?;
-      ensure(
-        project.keep_going == expected,
-        "trybuild must interpret the keep-going probe status in both directions",
-      )?;
-      ensure(
-        requests.len() == 3,
-        "successful preparation must build dependencies, probe keep-going, and clean",
-      )?;
-      ensure_all(&[
-        (
-          probe.stdout == OutputPolicy::Discard,
-          "the keep-going probe must discard standard output",
-        ),
-        (
-          probe.stderr == OutputPolicy::Discard,
-          "the keep-going probe must discard standard error",
-        ),
-        (clean.stdout == OutputPolicy::Discard, "suite cleanup must discard standard output"),
-        (clean.stderr == OutputPolicy::Discard, "suite cleanup must discard standard error"),
-      ])?;
+      let outcome = build_dependencies_with(&cargo, &mut project);
+      observations.push((project, outcome, recorder.process_requests(), expected));
     }
-    Ok(())
+    ensure_that(
+      (fixture, observations),
+      "both keep-going outcomes preserve build, probe, cleanup ordering and output policies",
+      |observation| {
+        let checked_observations = &observation.1;
+
+        checked_observations
+          .iter()
+          .all(|&(ref project, ref outcome, ref requests, expected)| {
+            outcome.is_ok()
+              && project.keep_going == expected
+              && matches!(requests.as_slice(), [_, probe, clean]
+          if probe.stdout == OutputPolicy::Discard && probe.stderr == OutputPolicy::Discard
+          && clean.stdout == OutputPolicy::Discard && clean.stderr == OutputPolicy::Discard)
+          })
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn run_and_metadata_requests_keep_distinct_domain_grammars() -> StdResult<(), TestFailure> {
+  fn run_and_metadata_requests_keep_distinct_domain_grammars() -> TestResult<RunMetadataObservation> {
     let fixture = TempDir::new("run-metadata-requests")?;
     let project = project(&fixture, "demo-tests", Selected::PassOnly, None);
     let recorder = RecordingEffects::default();
@@ -1059,34 +1075,29 @@ path = "main.rs"
     recorder.queue_process_result(Ok(process_output(0, metadata_json.into_bytes(), Vec::new())?));
     let cargo = recording_cargo(&recorder, None);
 
-    let run_output = ensure_ok_source(
-      run_test_with(&cargo, &project, &Name("demo-tests".to_owned()), None),
-      "the Cargo-run fallback must return its nonzero outcome as data",
-    )?;
-    let metadata = ensure_ok_source(metadata_with(&cargo), "metadata parsing must decode the captured raw bytes")?;
+    let run_output = run_test_with(&cargo, &project, &Name("demo-tests".to_owned()), None);
+    let metadata = metadata_with(&cargo);
     let requests = recorder.process_requests();
-    let run_request = ensure_some(requests.first(), "the first request must be the Cargo-run fallback")?;
-    let metadata_request = ensure_some(requests.get(1), "the second request must be Cargo metadata")?;
-    let expected_metadata_arguments = ["metadata", "--no-deps", "--format-version=1"]
-      .into_iter()
-      .map(OsString::from)
-      .collect::<Vec<_>>();
-    ensure_project_process_context(run_request, &project)?;
+    let expected_metadata_arguments = ["metadata", "--no-deps", "--format-version=1"].map(OsString::from);
+    ensure_that(
+      (fixture, project, run_output, metadata, requests),
+      "run and metadata requests retain their distinct grammars and outcomes",
+      |observation| {
+        let checked_project = &observation.1;
+        let checked_run_output = &observation.2;
+        let checked_metadata = &observation.3;
+        let checked_requests = &observation.4;
 
-    ensure_observed_status(&run_output, 7, "pass-test status interpretation must remain in trybuild's runner")?;
-    ensure_all(&[
-      (
-        run_request.arguments.iter().any(|argument| argument == "run"),
-        "the pass-test fallback must retain the Cargo run grammar",
-      ),
-      (
-        metadata_request.arguments == expected_metadata_arguments,
-        "metadata discovery must retain its exact Cargo grammar",
-      ),
-    ])?;
-    ensure(
-      metadata.packages.is_empty(),
-      "metadata parsing must preserve the decoded package collection",
+        checked_run_output.as_ref().is_ok_and(|output| output.status.code() == Some(7))
+          && checked_metadata
+            .as_ref()
+            .is_ok_and(|resolved_metadata| resolved_metadata.packages.is_empty())
+          && matches!(checked_requests.as_slice(), [run_request, metadata_request]
+          if project_process_context_matches(run_request, checked_project) && run_request.arguments.iter().any(|argument| argument == "run")
+          && metadata_request.arguments == expected_metadata_arguments)
+      },
     )
+    .map(drop)
+    .map_err(Into::into)
   }
 }

@@ -124,15 +124,26 @@ fn empty_patch(patch: &Map<String, RegistryPatch>) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
+  use strict_test_support::ensure_that;
+  use toml::ser::Error as TomlSerError;
 
   use super::*;
   use crate::internal::project::dependencies::GitSource;
+  use crate::internal::test_support::TestResult;
+
+  /// Manifest, insertion outcomes, and both serialized forms.
+  type PatchObservation = (
+    Manifest,
+    Option<Patch>,
+    Option<RegistryPatch>,
+    Option<RegistryPatch>,
+    Result<String, TomlSerError>,
+    Result<String, TomlSerError>,
+    bool,
+  );
 
   #[test]
-  fn patch_serialization_skips_only_empty_registries() -> Result<(), TestFailure> {
+  fn patch_serialization_skips_only_empty_registries() -> TestResult<PatchObservation> {
     let mut manifest = Manifest {
       cargo_features: Vec::new(),
       package:        Package {
@@ -154,7 +165,7 @@ mod tests {
       replace:        Map::new(),
     };
 
-    let empty_rendered = ensure_ok_source(toml::to_string(&manifest), "manifest without patches serializes")?;
+    let empty_rendered = toml::to_string(&manifest);
     let mut crates = Map::new();
     let replaced_crate = crates.insert("patched".to_owned(), Patch {
       path: Some(PathBuf::from("../patched")),
@@ -171,27 +182,33 @@ mod tests {
     manifest.patch = patch;
 
     let non_empty_patch = empty_patch(&manifest.patch);
-    let patched_rendered = ensure_ok_source(toml::to_string(&manifest), "manifest with patches serializes")?;
+    let patched_rendered = toml::to_string(&manifest);
 
-    ensure_all(&[
-      (replaced_crate.is_none(), "the patched crate is inserted once"),
-      (replaced_empty_registry.is_none(), "the empty patch registry is inserted once"),
+    ensure_that(
       (
-        replaced_crates_io_registry.is_none(),
-        "the populated patch registry is inserted once",
+        manifest, replaced_crate, replaced_empty_registry, replaced_crates_io_registry, empty_rendered, patched_rendered, non_empty_patch,
       ),
-      (empty_patch(&Map::new()), "an absent patch table is empty"),
-      (!non_empty_patch, "a registry with patched crates makes the patch table non-empty"),
-      (!empty_rendered.contains("[patch]"), "empty patch tables are omitted"),
-      (
-        patched_rendered.contains("[patch.crates-io.patched]"),
-        "non-empty patch registries are serialized",
-      ),
-      (patched_rendered.contains("path = \"../patched\""), "patch entries keep their paths"),
-      (
-        !patched_rendered.contains("[patch.empty]"),
-        "empty patch registries are skipped during serialization",
-      ),
-    ])
+      "patch serialization preserves populated registries and omits empty registries",
+      |observation| {
+        let checked_replaced_crate = &observation.1;
+        let checked_replaced_empty_registry = &observation.2;
+        let checked_replaced_crates_io_registry = &observation.3;
+        let checked_empty_rendered = &observation.4;
+        let checked_patched_rendered = &observation.5;
+        let checked_non_empty_patch = observation.6;
+
+        (checked_replaced_crate.is_none())
+          && (checked_replaced_empty_registry.is_none())
+          && (checked_replaced_crates_io_registry.is_none())
+          && (empty_patch(&Map::new()))
+          && (!checked_non_empty_patch)
+          && checked_empty_rendered.as_ref().is_ok_and(|text| !text.contains("[patch]"))
+          && checked_patched_rendered.as_ref().is_ok_and(|text| {
+            text.contains("[patch.crates-io.patched]") && text.contains("path = \"../patched\"") && !text.contains("[patch.empty]")
+          })
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 }

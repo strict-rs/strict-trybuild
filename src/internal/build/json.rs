@@ -67,6 +67,7 @@ struct RustcMessage {
 
 /// The outputs parsed out of one cargo build, keyed by source path, plus any
 /// non-message stdout cargo interleaved.
+#[derive(Debug)]
 pub(in crate::internal) struct ParsedOutputs {
   /// Cargo stdout with the JSON diagnostic messages removed.
   pub stdout:      String,
@@ -77,6 +78,7 @@ pub(in crate::internal) struct ParsedOutputs {
 }
 
 /// The accumulated, normalized stderr for a single test source file.
+#[derive(Debug)]
 pub(in crate::internal) struct Stderr {
   /// Whether the file compiled without an `error`-level diagnostic.
   pub success: bool,
@@ -220,13 +222,10 @@ mod tests {
   use std::fs;
   use std::path::Path;
   use std::path::PathBuf;
-  use std::result::Result as StdResult;
 
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
-  use strict_test_support::ensure_all;
-  use strict_test_support::ensure_ok_source;
-  use strict_test_support::ensure_some;
+  use strict_test_support::ensure_that;
 
   use super::*;
   use crate::internal::model::Expected;
@@ -237,6 +236,7 @@ mod tests {
   use crate::internal::project::manifest::Package;
   use crate::internal::sys::directory::Directory;
   use crate::internal::sys::env::Update;
+  use crate::internal::test_support::TestResult;
 
   fn project(fixture: &TempDir) -> Project {
     Project {
@@ -296,15 +296,18 @@ mod tests {
   }
 
   #[test]
-  fn parse_cargo_json_records_matching_diagnostics_and_executables() -> StdResult<(), TestFailure> {
+  fn parse_cargo_json_records_matching_diagnostics_and_executables() -> TestResult<(TempDir, ParsedOutputs, PathBuf, PathBuf)> {
     let fixture = TempDir::new("cargo-json-records")?;
     let project = project(&fixture);
     let source = fixture.child("source/case.rs");
-    ensure_ok_source(
-      fs::create_dir_all(source.parent().unwrap_or_else(|| Path::new("."))),
-      "source dir can be created",
-    )?;
-    ensure_ok_source(fs::write(&source, "fn main() {}\n"), "source file can be written")?;
+    fs::create_dir_all(source.parent().unwrap_or_else(|| Path::new("."))).map_err(|cause| TestFailure::Io {
+      context: "source dir can be created",
+      source:  cause,
+    })?;
+    fs::write(&source, "fn main() {}\n").map_err(|cause| TestFailure::Io {
+      context: "source file can be written",
+      source:  cause,
+    })?;
     let executable = fixture.child("target/debug/trybuild000");
     let name = Name("trybuild000".to_owned());
     let case = Test {
@@ -317,42 +320,48 @@ mod tests {
     let stdout = format!("prelude\n{warning}\n{warning}\n{error}\n{artifact}\ntrailer\n");
 
     let parsed = parse_cargo_json(&project, stdout.as_bytes(), &path_map(&name, &case, &source));
-    let stderr = ensure_some(
-      parsed.stderrs.get(&CanonicalPath::new(&source)),
-      "matching diagnostics are recorded",
-    )?;
-    let executable_path = ensure_some(
-      parsed.executables.get(&CanonicalPath::new(&source)),
-      "matching compiler artifacts record their executable",
-    )?;
+    ensure_that(
+      (fixture, parsed, source, executable),
+      "matching diagnostics and executable paths are retained without duplicate messages",
+      |observation| {
+        let checked_parsed = &observation.1;
+        let checked_source = &observation.2;
+        let checked_executable = &observation.3;
 
-    ensure_all(&[
-      (parsed.stdout == "prelude\ntrailer\n", "non-message cargo stdout is preserved"),
-      (!stderr.success, "an error-level diagnostic marks the test as failed"),
-      (
-        stderr.stderr.preferred().contains("warning: caution"),
-        "warning diagnostics are normalized into stderr",
-      ),
-      (
-        stderr.stderr.preferred().contains("error: broken"),
-        "error diagnostics are normalized into stderr",
-      ),
-      (executable_path == &executable, "matching artifact executable paths are retained"),
-    ])
+        checked_parsed.stdout == "prelude\ntrailer\n"
+          && checked_parsed
+            .stderrs
+            .get(&CanonicalPath::new(checked_source))
+            .is_some_and(|stderr| {
+              !stderr.success
+                && stderr.stderr.preferred().contains("warning: caution")
+                && stderr.stderr.preferred().contains("error: broken")
+            })
+          && checked_parsed.executables.get(&CanonicalPath::new(checked_source)) == Some(checked_executable)
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 
   #[test]
-  fn parse_cargo_json_discards_unrelated_messages_and_artifacts() -> StdResult<(), TestFailure> {
+  fn parse_cargo_json_discards_unrelated_messages_and_artifacts() -> TestResult<(TempDir, ParsedOutputs)> {
     let fixture = TempDir::new("cargo-json-discards")?;
     let project = project(&fixture);
     let source = fixture.child("source/case.rs");
     let other = fixture.child("source/other.rs");
-    ensure_ok_source(
-      fs::create_dir_all(source.parent().unwrap_or_else(|| Path::new("."))),
-      "source dir can be created",
-    )?;
-    ensure_ok_source(fs::write(&source, "fn main() {}\n"), "source file can be written")?;
-    ensure_ok_source(fs::write(&other, "fn main() {}\n"), "other source file can be written")?;
+    fs::create_dir_all(source.parent().unwrap_or_else(|| Path::new("."))).map_err(|cause| TestFailure::Io {
+      context: "source dir can be created",
+      source:  cause,
+    })?;
+    fs::write(&source, "fn main() {}\n").map_err(|cause| TestFailure::Io {
+      context: "source file can be written",
+      source:  cause,
+    })?;
+    fs::write(&other, "fn main() {}\n").map_err(|cause| TestFailure::Io {
+      context: "other source file can be written",
+      source:  cause,
+    })?;
     let name = Name("trybuild000".to_owned());
     let case = Test {
       path:     PathBuf::from("case.rs"),
@@ -371,10 +380,15 @@ mod tests {
 
     let parsed = parse_cargo_json(&project, stdout.as_bytes(), &path_map(&name, &case, &source));
 
-    ensure_all(&[
-      (parsed.stdout.is_empty(), "discarded JSON messages do not leak into cargo stdout"),
-      (parsed.stderrs.is_empty(), "unrelated diagnostics are discarded"),
-      (parsed.executables.is_empty(), "unrelated artifacts are discarded"),
-    ])
+    ensure_that(
+      (fixture, parsed),
+      "unrelated Cargo messages and artifacts are discarded",
+      |observation| {
+        let checked_parsed = &observation.1;
+        (checked_parsed.stdout.is_empty()) && (checked_parsed.stderrs.is_empty()) && (checked_parsed.executables.is_empty())
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
   }
 }

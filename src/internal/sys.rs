@@ -32,19 +32,18 @@ pub(in crate::internal) type Result<T> = StdResult<T, SysError>;
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
 
   use super::*;
 
   #[test]
-  fn update_var_message_lists_supported_modes() -> StdResult<(), TestFailure> {
-    let error = SysError::UpdateVar(OsString::from("later"));
-    let message = error.to_string();
-
-    strict_test_support::ensure(
-      message == r#"unrecognized value of TRYBUILD: "later" is not one of "verify", "wip", "overwrite""#,
+  fn update_var_message_lists_supported_modes() -> StdResult<(), PredicateFailure<SysError>> {
+    ensure_that(
+      SysError::UpdateVar(OsString::from("later")),
       "invalid TRYBUILD values report the supported modes",
-    )?;
-    Ok(())
+      |checked_error| checked_error.to_string() == r#"unrecognized value of TRYBUILD: "later" is not one of "verify", "wip", "overwrite""#,
+    )
+    .map(drop)
   }
 }
