@@ -7,6 +7,7 @@
 #[cfg(test)]
 mod tests {
   use std::fs;
+  use std::io;
   use std::path::Path;
   use std::path::PathBuf;
 
@@ -18,9 +19,30 @@ mod tests {
   use strict_test_support::TestFailure;
   use strict_test_support::capture_ignored_test_with;
   use strict_test_support::ensure_that;
+  use toml::de::Error as TomlDeError;
 
-  /// Temporary projects, child captures, and the generated lockfile location.
-  type ForeignObservations = ([TempDir; 3], [Result<CapturedBinary, TestFailure>; 3], PathBuf);
+  /// A distinctive compiler diagnostic from the broken dependency fixture.
+  const DEPENDENCY_DIAGNOSTIC: &str = "foreign dependency build failed";
+
+  /// The dependency aliases deliberately inherited by the profile fixture.
+  const INHERITED_ALIASES: [&str; 4] = ["normal_dep", "dev_dep", "target_dep", "target_dev_dep"];
+
+  /// Temporary projects, silent child captures, the human run, and the generated lockfile.
+  type ForeignObservations = (
+    [TempDir; 3],
+    [Result<CapturedBinary, TestFailure>; 3],
+    Result<CapturedBinary, TestFailure>,
+    PathBuf,
+  );
+
+  /// The isolated crate and the full child result from compiling its pass case.
+  type ForeignCapture = (TempDir, Result<CapturedBinary, TestFailure>);
+
+  /// The real workspace, child capture, and complete generated manifest parse.
+  type WorkspaceObservation = (TempDir, Result<CapturedBinary, TestFailure>, GeneratedManifest);
+
+  /// Reading and decoding the output can fail independently of the runner.
+  type GeneratedManifest = io::Result<Result<toml::Table, TomlDeError>>;
 
   /// Fixture setup and native captured outcomes remain distinct failures.
   #[derive(Debug, thiserror::Error)]
@@ -28,55 +50,70 @@ mod tests {
     #[error(transparent)]
     Fixture(#[from] TestFailure),
     #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
     Observation(#[from] Box<PredicateFailure<ForeignObservations>>),
+    #[error(transparent)]
+    Capture(#[from] Box<PredicateFailure<ForeignCapture>>),
+  }
+
+  /// Workspace setup and the resulting evidence carry their own failures.
+  #[derive(Debug, thiserror::Error)]
+  enum WorkspaceError {
+    #[error(transparent)]
+    Fixture(#[from] TestFailure),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Observation(#[from] Box<PredicateFailure<WorkspaceObservation>>),
   }
 
   /// Complete report or setup failure from an isolated foreign crate.
   type ChildResult = Result<(), Box<PredicateFailure<Result<trybuild::Report, trybuild::TryBuildError>>>>;
 
+  /// The human runner's typed result, independent of whatever it printed.
+  type HumanChildResult = Result<(), Box<PredicateFailure<Result<(), trybuild::TryBuildError>>>>;
+
   fn write_foreign_crate(root: &Path, package: &str, lib_rs: &str) -> Result<(), TestFailure> {
-    fs::create_dir_all(root.join("src")).map_err(|source| TestFailure::Io {
-      context: "foreign crate src directory can be created",
-      source,
-    })?;
-    fs::create_dir_all(root.join("tests").join("ui")).map_err(|source| TestFailure::Io {
-      context: "foreign crate ui directory can be created",
-      source,
-    })?;
-    fs::write(
-      root.join("Cargo.toml"),
-      format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n"),
+    write_library(
+      root,
+      &format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n"),
+      lib_rs,
     )
     .map_err(|source| TestFailure::Io {
-      context: "foreign crate manifest can be written",
+      context: "foreign library fixture can be written",
       source,
     })?;
-    fs::write(root.join("src").join("lib.rs"), lib_rs).map_err(|source| TestFailure::Io {
-      context: "foreign crate lib can be written",
-      source,
-    })?;
-    fs::write(root.join("tests").join("ui").join("pass.rs"), "fn main() {}\n").map_err(|source| TestFailure::Io {
+    write_pass_fixture(root, "fn main() {}\n").map_err(|source| TestFailure::Io {
       context: "foreign crate pass fixture can be written",
       source,
     })
   }
 
+  /// Write a library and its manifest at the crate's actual location.
+  fn write_library(root: &Path, manifest: &str, lib_rs: &str) -> io::Result<()> {
+    let source_dir = root.join("src");
+    fs::create_dir_all(&source_dir)?;
+    fs::write(root.join("Cargo.toml"), manifest)?;
+    fs::write(source_dir.join("lib.rs"), lib_rs)
+  }
+
+  /// Place the pass case where the child runner registers it.
+  fn write_pass_fixture(root: &Path, input: &str) -> io::Result<()> {
+    let ui = root.join("tests").join("ui");
+    fs::create_dir_all(&ui)?;
+    fs::write(ui.join("pass.rs"), input)
+  }
+
   /// Writes a minimal library crate used as an external path dependency.
   fn write_path_dependency(root: &Path, package: &str, lib_rs: &str) -> Result<(), TestFailure> {
-    fs::create_dir_all(root.join("src")).map_err(|source| TestFailure::Io {
-      context: "path dependency src directory can be created",
-      source,
-    })?;
-    fs::write(
-      root.join("Cargo.toml"),
-      format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n"),
+    write_library(
+      root,
+      &format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n"),
+      lib_rs,
     )
     .map_err(|source| TestFailure::Io {
-      context: "path dependency manifest can be written",
-      source,
-    })?;
-    fs::write(root.join("src").join("lib.rs"), lib_rs).map_err(|source| TestFailure::Io {
-      context: "path dependency library can be written",
+      context: "path dependency fixture can be written",
       source,
     })
   }
@@ -103,7 +140,7 @@ mod tests {
     write_foreign_crate(lock_crate.path(), "trybuild-foreign-lock", "pub fn value() -> u8 { 1 }\n")?;
     let lock_target = lock_crate.child("target-root");
     let generated_lockfile = lock_target.join("tests/trybuild/trybuild-foreign-lock/Cargo.lock");
-    let lockfile_child = capture_ignored_test_with("tests::lockfile_generation_child", |request| {
+    let lockfile_child = capture_ignored_test_with("tests::pass_foreign_case_child", |request| {
       configure_foreign_child(request, lock_crate.path(), &lock_target);
     });
 
@@ -111,11 +148,18 @@ mod tests {
     write_foreign_crate(
       broken_crate.path(),
       "trybuild-foreign-broken",
-      "pub fn broken() { let _: u8 = \"no\"; }\n",
+      &format!("compile_error!({DEPENDENCY_DIAGNOSTIC:?});\n"),
     )?;
     let broken_target = broken_crate.child("target-root");
     let dependency_child = capture_ignored_test_with("tests::dependency_build_failure_child", |request| {
       configure_foreign_child(request, broken_crate.path(), &broken_target);
+    });
+    let human_dependency_child = capture_ignored_test_with("tests::dependency_build_failure_human_child", |request| {
+      configure_foreign_child(request, broken_crate.path(), &broken_target);
+      request.environment.push(EnvironmentChange::Set {
+        name:  "CARGO_TERM_COLOR".into(),
+        value: "never".into(),
+      });
     });
 
     let path_fixture = TempDir::new("foreign-nested-path-deps")?;
@@ -163,19 +207,151 @@ mod tests {
       (
         [lock_crate, broken_crate, path_fixture],
         [lockfile_child, dependency_child, path_dependency_child],
+        human_dependency_child,
         generated_lockfile,
       ),
-      "foreign project setup, dependency errors, and normalized diagnostics stay terminal-free",
-      |observation| {
-        let checked_captures = &observation.1;
-        let checked_lockfile = &observation.2;
-
-        checked_lockfile.exists()
-          && checked_captures.iter().all(|result| {
+      "foreign setup and normalization stay silent in try_run, while run replays the dependency diagnostic once",
+      |checked| {
+        checked.3.exists()
+          && checked.1.iter().all(|result| {
             result
               .as_ref()
               .is_ok_and(|capture| capture.output.status.success() && capture.output.stderr.is_empty())
           })
+          && checked.2.as_ref().is_ok_and(dependency_diagnostic_was_replayed)
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(Into::into)
+  }
+
+  /// Require the dependency diagnostic to be replayed once before the human setup error.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "the replay oracle checks the human child's captured stderr independently of the typed setup outcome it validates"
+  )]
+  fn dependency_diagnostic_was_replayed(capture: &CapturedBinary) -> bool {
+    let stderr = String::from_utf8_lossy(&capture.output.stderr);
+    let diagnostic = format!("error: {DEPENDENCY_DIAGNOSTIC}");
+    let mut diagnostics = stderr.lines().filter(|line| *line == diagnostic);
+    capture.output.status.success()
+      && diagnostics.next().is_some()
+      && diagnostics.next().is_none()
+      && stderr
+        .split_once(&diagnostic)
+        .is_some_and(|(_, remaining)| remaining.contains("cargo failed to build the generated project's dependencies"))
+  }
+
+  /// Materialize a member whose generated UI crate needs the workspace's profile and inherited
+  /// dependencies.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "the workspace fixture independently defines path resolution, inheritance, and compilation inputs for the real child"
+  )]
+  fn write_profile_workspace(workspace: &TempDir, member: &Path) -> Result<(), WorkspaceError> {
+    fs::write(
+      workspace.child("Cargo.toml"),
+      r#"
+[workspace]
+members = ["member"]
+resolver = "3"
+
+[workspace.dependencies]
+normal_dep = { path = "deps/normal_dep" }
+dev_dep = { path = "deps/dev_dep" }
+target_dep = { path = "deps/target_dep" }
+target_dev_dep = { path = "deps/target_dev_dep" }
+build_dep = { path = "deps/build_dep" }
+local_dep = { path = "deps/local_dep" }
+unused_dep = { path = "deps/unused_dep" }
+
+[profile.dev]
+debug-assertions = false
+
+[profile.dev.build-override]
+debug-assertions = true
+"#,
+    )?;
+    for name in INHERITED_ALIASES.into_iter().chain(["build_dep", "unused_dep", "local_dep"]) {
+      write_path_dependency(&workspace.child("deps").join(name), name, "pub fn witness() {}\n")?;
+    }
+    write_library(
+      member,
+      r#"
+[package]
+name = "profile-member"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+normal_dep.workspace = true
+local_dep = { path = "../deps/local_dep" }
+
+[dev-dependencies]
+dev_dep.workspace = true
+
+[build-dependencies]
+build_dep.workspace = true
+
+[target.'cfg(all())'.dependencies]
+target_dep.workspace = true
+
+[target.'cfg(all())'.dev-dependencies]
+target_dev_dep.workspace = true
+"#,
+      "pub fn witness() {}\n",
+    )?;
+    fs::write(
+      member.join("build.rs"),
+      r#"
+#[cfg(not(debug_assertions))]
+compile_error!("the member build script must use the workspace build override");
+
+fn main() {
+    build_dep::witness();
+}
+"#,
+    )?;
+    write_pass_fixture(
+      member,
+      r#"
+#[cfg(debug_assertions)]
+compile_error!("the generated crate must use the workspace profile");
+
+fn main() {
+    normal_dep::witness();
+    local_dep::witness();
+    dev_dep::witness();
+    target_dep::witness();
+    target_dev_dep::witness();
+}
+"#,
+    )?;
+    Ok(())
+  }
+
+  #[test]
+  fn generated_project_inherits_the_workspace_profile_and_only_used_dependencies() -> Result<(), WorkspaceError> {
+    let workspace = TempDir::new("foreign-profile")?;
+    let member = workspace.child("member");
+    let target = workspace.child("target-root");
+    write_profile_workspace(&workspace, &member)?;
+
+    let child = capture_ignored_test_with("tests::pass_foreign_case_child", |request| {
+      configure_foreign_child(request, &member, &target);
+    });
+    let generated_path = target.join("tests/trybuild/profile-member/Cargo.toml");
+    let generated = fs::read_to_string(generated_path).map(|source| toml::from_str::<toml::Table>(&source));
+    ensure_that(
+      (workspace, child, generated),
+      "the case and member build script use their respective profiles, and the generated manifest inherits only UI dependencies",
+      |checked| {
+        checked
+          .1
+          .as_ref()
+          .is_ok_and(|capture| capture.output.status.success() && capture.output.stderr.is_empty())
+          && retains_used_inheritance(&checked.2)
       },
     )
     .map(drop)
@@ -184,14 +360,67 @@ mod tests {
   }
 
   #[test]
-  #[ignore = "driven by try_run_sets_up_foreign_projects_and_normalizes_nested_path_dependencies via capture_ignored_test_with"]
-  fn lockfile_generation_child() -> ChildResult {
+  fn try_run_applies_its_compiler_configuration_with_encoded_host_flags() -> Result<(), ForeignError> {
+    let fixture = TempDir::new("foreign-encoded-flags")?;
+    write_foreign_crate(fixture.path(), "foreign-encoded", "pub fn witness() {}\n")?;
+    write_pass_fixture(
+      fixture.path(),
+      r#"
+#[cfg(not(trybuild))]
+compile_error!("the generated compiler must see trybuild's cfg");
+#[cfg(strict_trybuild_host_only)]
+compile_error!("a host-only cfg reached the generated compiler");
+
+fn main() {}
+"#,
+    )?;
+    let child = capture_ignored_test_with("tests::pass_foreign_case_child", |request| {
+      configure_foreign_child(request, fixture.path(), &fixture.child("target-root"));
+      request.environment.push(EnvironmentChange::Set {
+        name:  "CARGO_ENCODED_RUSTFLAGS".into(),
+        value: "--cfg\u{1f}strict_trybuild_host_only".into(),
+      });
+    });
+    ensure_that(
+      (fixture, child),
+      "the generated compiler uses trybuild's configuration under encoded host flags",
+      |checked| {
+        checked
+          .1
+          .as_ref()
+          .is_ok_and(|capture| capture.output.status.success() && capture.output.stderr.is_empty())
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(Into::into)
+  }
+
+  /// Check the manifest's exact inheritance set independent of the child's execution result.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "the generated manifest oracle checks parsed dependency aliases separately from compilation under the inherited profile"
+  )]
+  fn retains_used_inheritance(generated: &GeneratedManifest) -> bool {
+    generated
+      .as_ref()
+      .ok()
+      .and_then(|decoded| decoded.as_ref().ok())
+      .and_then(|manifest| manifest.get("workspace"))
+      .and_then(|workspace| workspace.get("dependencies"))
+      .and_then(toml::Value::as_table)
+      .is_some_and(|deps| deps.len() == INHERITED_ALIASES.len() && INHERITED_ALIASES.into_iter().all(|alias| deps.contains_key(alias)))
+  }
+
+  #[test]
+  #[ignore = "driven by the foreign project fixtures via capture_ignored_test_with"]
+  fn pass_foreign_case_child() -> ChildResult {
     let mut cases = trybuild::TestCases::new();
     cases.pass("tests/ui/pass.rs");
 
     ensure_that(
       cases.try_run(trybuild::Update::Verify),
-      "lockfile generation child",
+      "the generated foreign pass case compiles and runs",
       |checked_outcome| {
         checked_outcome.as_ref().is_ok_and(|report| {
           matches!(report.cases.as_slice(), [case]
@@ -211,20 +440,32 @@ mod tests {
 
     ensure_that(
       cases.try_run(trybuild::Update::Verify),
-      "dependency build failure child",
-      |checked_outcome| {
-        matches!(
-          checked_outcome,
-          &Err(trybuild::TryBuildError::Build(trybuild::BuildError::DependencyBuild(_)))
-        ) && checked_outcome.as_ref().is_err_and(|error| {
-          error
-            .to_string()
-            .contains("cargo failed to build the generated project's dependencies")
-        })
-      },
+      "try_run retains the dependency's compiler diagnostic in its typed failure",
+      retains_dependency_diagnostic,
     )
     .map(drop)
     .map_err(Box::new)
+  }
+
+  #[test]
+  #[ignore = "driven by the foreign dependency build failure test via capture_ignored_test_with"]
+  fn dependency_build_failure_human_child() -> HumanChildResult {
+    let mut cases = trybuild::TestCases::new();
+    cases.pass("tests/ui/pass.rs");
+
+    ensure_that(
+      cases.run(),
+      "the human runner still returns the captured compiler diagnostic as a typed failure",
+      retains_dependency_diagnostic,
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  /// Check the real Cargo failure payload without replacing the typed result.
+  fn retains_dependency_diagnostic<T>(outcome: &Result<T, trybuild::TryBuildError>) -> bool {
+    matches!(outcome, &Err(trybuild::TryBuildError::Build(trybuild::BuildError::DependencyBuild(ref build)))
+      if build.output.contains(DEPENDENCY_DIAGNOSTIC))
   }
 
   #[test]

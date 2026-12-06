@@ -18,8 +18,8 @@ mod tests {
     TempDir,
     Result<trybuild::Report, trybuild::TryBuildError>,
     Result<trybuild::Report, trybuild::TryBuildError>,
-    [PathBuf; 3],
-    [io::Result<String>; 2],
+    [PathBuf; 4],
+    [io::Result<String>; 3],
   );
 
   /// Fixture failures and complete overwrite observations remain typed.
@@ -50,6 +50,7 @@ mod tests {
     let fixture = TempDir::new("overwrite-batched")?;
     let stale = fixture.child("stale.rs");
     let missing = fixture.child("missing.rs");
+    let absent_source = fixture.child("absent.rs");
     let bad_glob = fixture.child("[*.rs");
     write_compile_fail(&stale, "fn main() { let _: u32 = \"text\"; }\n")?;
     write_compile_fail(&missing, "fn main() { let _: bool = 0u8; }\n")?;
@@ -60,6 +61,7 @@ mod tests {
 
     let mut cases = trybuild::TestCases::new();
     cases.compile_fail(&stale);
+    cases.compile_fail(&absent_source);
     cases.compile_fail(&missing);
     cases.compile_fail(&bad_glob);
 
@@ -67,31 +69,36 @@ mod tests {
     let snapshots = [
       fs::read_to_string(stale.with_extension("stderr")),
       fs::read_to_string(missing.with_extension("stderr")),
+      fs::read_to_string(absent_source.with_extension("stderr")),
     ];
     ensure_that(
-      (fixture, empty, report, [stale, missing, bad_glob], snapshots),
-      "empty and batched overwrite runs preserve every outcome and diagnostic",
+      (fixture, empty, report, [stale, missing, bad_glob, absent_source], snapshots),
+      "batched overwrite reports a missing source and still updates both valid cases",
       |observation| {
         let checked_empty = &observation.1;
         let checked_report = &observation.2;
         let checked_paths = &observation.3;
         let checked_snapshots = &observation.4;
 
-        let [ref stale_path, ref missing_path, ref invalid_glob] = *checked_paths;
+        let [ref stale_path, ref missing_path, ref invalid_glob, ref missing_source] = *checked_paths;
         checked_empty
           .as_ref()
           .is_ok_and(|resolved_report| resolved_report.cases.is_empty())
           && checked_report.as_ref().is_ok_and(|completed_report| {
-            completed_report.cases.len() == 3
+            completed_report.cases.len() == 4
               && matches!(outcome_of(completed_report, stale_path), Some(&Ok(trybuild::Outcome::Overwrote(_))))
               && matches!(
                 outcome_of(completed_report, missing_path),
                 Some(&Ok(trybuild::Outcome::Overwrote(_)))
               )
               && outcome_of(completed_report, invalid_glob).is_some_and(Result::is_err)
+              && matches!(outcome_of(completed_report, missing_source),
+                Some(&Err(trybuild::TryBuildError::Sys(trybuild::SysError::Open(ref path, ref source))))
+                if path == missing_source && source.kind() == io::ErrorKind::NotFound)
           })
-          && matches!(checked_snapshots, &[Ok(ref stale_text), Ok(ref missing_text)]
-            if stale_text.contains("expected `u32`, found `&str`") && missing_text.contains("expected `bool`, found `u8`"))
+          && matches!(checked_snapshots, &[Ok(ref stale_text), Ok(ref missing_text), Err(ref missing_snapshot)]
+            if stale_text.contains("expected `u32`, found `&str`") && missing_text.contains("expected `bool`, found `u8`")
+            && missing_snapshot.kind() == io::ErrorKind::NotFound)
       },
     )
     .map(drop)

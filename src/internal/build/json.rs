@@ -231,12 +231,11 @@ mod tests {
   use crate::internal::model::Expected;
   use crate::internal::project::KeepGoing;
   use crate::internal::project::Selected;
-  use crate::internal::project::manifest::Edition;
-  use crate::internal::project::manifest::Manifest;
-  use crate::internal::project::manifest::Package;
+  use crate::internal::project::rustflags::RustcThreads;
   use crate::internal::sys::directory::Directory;
   use crate::internal::sys::env::Update;
   use crate::internal::test_support::TestResult;
+  use crate::internal::test_support::generated_manifest_fixture;
 
   fn project(fixture: &TempDir) -> Project {
     Project {
@@ -249,24 +248,9 @@ mod tests {
       features:          None,
       workspace:         Directory::new(fixture.path()),
       path_dependencies: Vec::new(),
-      manifest:          Manifest {
-        cargo_features: Vec::new(),
-        package:        Package {
-          name:     "demo-tests".to_owned(),
-          version:  "0.0.0".to_owned(),
-          edition:  Edition::default(),
-          resolver: None,
-          publish:  false,
-        },
-        features:       Map::new(),
-        dependencies:   Map::new(),
-        target:         Map::new(),
-        bins:           Vec::new(),
-        workspace:      None,
-        patch:          Map::new(),
-        replace:        Map::new(),
-      },
+      manifest:          generated_manifest_fixture("demo-tests"),
       keep_going:        KeepGoing::No,
+      rustc_threads:     RustcThreads::CompilerDefault,
     }
   }
 

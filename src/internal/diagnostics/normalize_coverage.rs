@@ -153,15 +153,16 @@ fn malformed_registry_paths_remain_unchanged() -> Result<(), ComparisonFailure<S
     "--> /cargo/registry/src/custom-ABCDEF1234567890/demo/src/lib.rs:3:4\n",
     "--> /cargo/registry/src/custom-abcdef123456789g/demo/src/lib.rs:5:6\n",
     "--> /cargo/registry/src/-abcdef1234567890/demo/src/lib.rs:7:8\n",
+    "--> /cargo/registry/src/unqualified/demo/src/lib.rs:9:10\n",
     "--> /cargo/registry/src/custom-abcdef1234567890\n",
-    "--> /cargo/registry/source/custom-abcdef1234567890/demo/src/lib.rs:9:10\n",
+    "--> /cargo/registry/source/custom-abcdef1234567890/demo/src/lib.rs:11:12\n",
   );
   let rendered = fixture.preferred(input);
 
   ensure_eq(
     rendered,
     input,
-    "short, uppercase, nonhex, nameless, incomplete, and non-registry paths remain unchanged",
+    "malformed registry paths and source paths with similar names keep their original locations",
   )
   .map(drop)
 }
@@ -213,15 +214,17 @@ fn rustlib_and_near_miss_registry_paths_take_opposite_branches() -> Result<(), B
   let rendered = fixture.preferred(
     "error: rust paths\n--> /rustc/0123456789abcdef0123456789abcdef01234567/library/core/src/lib.rs:1:2\n--> \
      /rustc/not-a-valid-hash/library/core/src/lib.rs:3:4\n--> \
+     /rustc/0123456789abcdef0123456789abcdef01234567/compiler/rustc_driver/src/lib.rs:4:5\n--> \
      /home/me/.cargo/registry/src/index.crates.io-notvalid/serde_json-1.0.64/src/de.rs:5:6\n",
   );
 
   ensure_that(
     rendered,
-    "rustlib and near miss registry paths take opposite branches",
+    "standard-library paths are normalized and compiler or malformed paths retain their locations",
     |checked_rendered| {
       (checked_rendered.contains("--> $RUST/core/src/lib.rs"))
         && (checked_rendered.contains("/rustc/not-a-valid-hash/library/core/src/lib.rs"))
+        && (checked_rendered.contains("/rustc/0123456789abcdef0123456789abcdef01234567/compiler/rustc_driver/src/lib.rs:4:5"))
         && (checked_rendered.contains("index.crates.io-notvalid"))
     },
   )

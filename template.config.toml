@@ -1,4 +1,4 @@
-schema-version = "0.4.0"
+schema-version = "0.4.1"
 
 [template]
 id = "rust-template"
@@ -10,6 +10,18 @@ branch = "main"
 
 [ecosystems.cargo.layout]
 kind = "flat"
+
+# Successful assertions cover one outcome of their test-code branches.
+[ecosystems.cargo.coverage.non-production.total]
+branches = 50.0
+
+[ecosystems.cargo.coverage.non-production.per-file]
+branches = 50.0
+
+# The assertion-failure adapter is exercised when a test fails.
+[ecosystems.cargo.coverage.non-production.per-file-overrides."src/internal/test_support.rs"]
+regions = 82.35 # 14 of 17 regions
+functions = 50.0 # 1 of 2 functions
 
 # strict-trybuild retains a repository-specific extension seam while standard workflows use the installed template binary
 [[interaction.rules]]

@@ -537,6 +537,25 @@ mod tests {
   }
 
   #[test]
+  fn render_warning_only_pass_preserves_section_spacing() -> Result<(), RenderError> {
+    let detail = PassDetail {
+      stdout:   String::new(),
+      stderr:   String::new(),
+      warnings: "compiler warning\n".to_owned(),
+    };
+    let text = rendered(|reporter| render_pass(reporter, &detail))?;
+    ensure_expectations(text, vec![
+      Expect::Present("ok\n\nWARNINGS:\n", "the warning section is separated from the pass status"),
+      Expect::Present("compiler warning\n", "the compiler warning is displayed"),
+      Expect::Absent("STDOUT:", "empty stdout is omitted"),
+      Expect::Absent("STDERR:", "empty stderr is omitted"),
+    ])
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(Into::into)
+  }
+
+  #[test]
   fn render_error_dispatches_rich_failure_details() -> Result<(), RenderError> {
     let text = rendered(|reporter| {
       let unexpected = DiagnosticsError::ShouldNotHaveCompiled(Box::new(UnexpectedSuccess {

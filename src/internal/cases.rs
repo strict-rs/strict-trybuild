@@ -51,6 +51,8 @@ impl TestCases {
 
   /// Compiles and checks every registered case.
   ///
+  /// Streams build diagnostics from dependencies and reports each resolved case on stderr.
+  ///
   /// # Errors
   ///
   /// Returns [`TryBuildError`](crate::TryBuildError) if any registered case fails, or if the

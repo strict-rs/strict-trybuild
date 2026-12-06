@@ -1,5 +1,5 @@
-//! Reading the crate-under-test's manifest — and its workspace's `[workspace]`,
-//! `[patch]`, and `[replace]` sections — and rewriting relative path
+//! Reading the crate-under-test's manifest and its workspace-root settings,
+//! including profiles and patches, and rewriting relative path
 //! dependencies so the generated project resolves them from its own location.
 
 use std::collections::BTreeMap as Map;
@@ -53,7 +53,7 @@ pub(in crate::internal) fn get_manifest(manifest_dir: &Directory) -> ProjectResu
   Ok(manifest)
 }
 
-/// Reads the workspace's `[workspace]`, `[patch]`, and `[replace]` sections,
+/// Reads the workspace's inheritance, profiles, patches and replacements,
 /// rewriting their relative paths to absolute and dropping any `trybuild` entry.
 #[allow(
   clippy::single_call_fn,
@@ -112,15 +112,21 @@ fn fix_replacements(replacements: &mut Map<String, Patch>, dir: &Directory) {
 /// The workspace-root sections trybuild copies into the generated project.
 #[derive(Deserialize, Default, Debug)]
 pub(in crate::internal) struct WorkspaceManifest {
+  /// Unstable `cargo-features` enabled by the workspace root.
+  #[serde(rename = "cargo-features", default)]
+  pub cargo_features: Vec<String>,
   /// The `[workspace]` table.
   #[serde(default)]
-  pub workspace: WorkspaceWorkspace,
+  pub workspace:      WorkspaceWorkspace,
+  /// The `[profile]` table, including arbitrary Cargo profile names and overrides.
+  #[serde(default)]
+  pub profile:        toml::Table,
   /// The `[patch]` tables, keyed by registry.
   #[serde(default)]
-  pub patch:     Map<String, RegistryPatch>,
+  pub patch:          Map<String, RegistryPatch>,
   /// The `[replace]` table.
   #[serde(default)]
-  pub replace:   Map<String, Patch>,
+  pub replace:        Map<String, Patch>,
 }
 
 /// The `[workspace]` table, reduced to the parts trybuild inherits.

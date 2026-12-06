@@ -1,10 +1,10 @@
 //! Orchestration: expanding globs, synthesizing the throwaway project, building
 //! the test binaries, and checking each one against its `.stderr` snapshot.
 //!
-//! The core ([`compute`]) writes nothing to the terminal: it returns a typed
-//! per-fixture [`Report`]. The human entry ([`run`]) renders that report through
-//! a [`Reporter`] as each case resolves; the programmatic entry ([`try_run`])
-//! returns it untouched.
+//! The core ([`compute`]) returns a typed per-fixture [`Report`]. The human
+//! entry ([`run`]) replays dependency stderr and renders each resolved case
+//! through a [`Reporter`]. The programmatic entry ([`try_run`]) returns the
+//! report without terminal output.
 
 mod expand;
 
@@ -13,7 +13,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
-use std::fs::File;
+use std::io;
 use std::iter;
 use std::mem;
 use std::path::Path;
@@ -25,6 +25,7 @@ use self::expand::expand_globs;
 use crate::internal::build::BuildError;
 use crate::internal::build::CompileFailure;
 use crate::internal::build::cargo;
+use crate::internal::build::cargo::DependencyOutput;
 use crate::internal::build::cargo::Metadata;
 use crate::internal::build::cargo::PackageMetadata;
 use crate::internal::build::json::Stderr;
@@ -62,6 +63,7 @@ use crate::internal::project::manifest::Edition;
 use crate::internal::project::manifest::Manifest;
 use crate::internal::project::manifest::Package;
 use crate::internal::project::manifest::Workspace;
+use crate::internal::project::rustflags::RustcThreads;
 use crate::internal::report::message::render_case;
 use crate::internal::report::message::render_no_tests;
 use crate::internal::report::message::render_setup_fail;
@@ -117,9 +119,14 @@ pub(in crate::internal) type Result<T> = StdResult<T, RunnerError>;
 /// and checks every case — invoking `view` as each case resolves and collecting
 /// every case into a [`Report`].
 ///
-/// Writes nothing to the terminal. The outer `Err` is a setup failure (no cases
-/// ran); per-case failures live in each [`CaseReport::outcome`].
-fn compute(registered: &[Test], update: Update, view: &mut dyn FnMut(&CaseReport, bool)) -> error::Result<Report> {
+/// The outer `Err` is a setup failure. Per-case failures live in each
+/// [`CaseReport::outcome`]. The caller chooses whether to replay dependency stderr.
+fn compute(
+  registered: &[Test],
+  update: Update,
+  dependency_output: DependencyOutput,
+  view: &mut dyn FnMut(&CaseReport, bool),
+) -> error::Result<Report> {
   let mut tests = expand_globs(registered);
   filter(&mut tests);
 
@@ -130,9 +137,9 @@ fn compute(registered: &[Test], update: Update, view: &mut dyn FnMut(&CaseReport
     });
   }
 
-  let mut project = prepare(&tests, update)?;
+  let mut project = prepare(&mut tests, update)?;
   let _lock = Lock::acquire(path!(project.dir / ".lock"))?;
-  write(&mut project)?;
+  write(&mut project, dependency_output)?;
 
   let show_expected = project.selected.both();
 
@@ -187,7 +194,7 @@ fn record_case(
   reason = "terminal-free orchestration returns the complete per-case outcome model without invoking the human rendering layer"
 )]
 pub(in crate::internal) fn try_run(registered: &[Test], update: Update) -> error::Result<Report> {
-  compute(registered, update, &mut |_case, _show_expected| {})
+  compute(registered, update, DependencyOutput::Capture, &mut |_case, _show_expected| {})
 }
 
 /// Human entry: runs every registered case, streaming per-case progress to the
@@ -217,7 +224,7 @@ pub(in crate::internal) fn run(registered: &[Test]) -> error::Result<()> {
   reporter.emit(format_args!("\n\n"));
   // Bind before matching so the borrowing render closure is dropped here,
   // freeing `reporter` for the `Err` arm and the trailing output below.
-  let computed = compute(registered, update, &mut |case, show_expected| {
+  let computed = compute(registered, update, DependencyOutput::Replay, &mut |case, show_expected| {
     render_case(&mut reporter, case, show_expected);
   });
   let report = match computed {
@@ -277,7 +284,7 @@ fn aggregate(report: &Report) -> error::Result<()> {
   reason = "project preparation is the orchestration phase that converts registered cases and Cargo metadata into one throwaway build \
             model"
 )]
-fn prepare(tests: &[ExpandedTest], update: Update) -> error::Result<Project> {
+fn prepare(tests: &mut [ExpandedTest], update: Update) -> error::Result<Project> {
   let Metadata {
     target_directory: target_dir,
     workspace_root: workspace,
@@ -286,7 +293,7 @@ fn prepare(tests: &[ExpandedTest], update: Update) -> error::Result<Project> {
 
   let mut has_pass = false;
   let mut has_compile_fail = false;
-  for expanded in tests {
+  for expanded in &*tests {
     match expanded.test.expected {
       Expected::Pass => has_pass = true,
       Expected::CompileFail => has_compile_fail = true,
@@ -296,6 +303,12 @@ fn prepare(tests: &[ExpandedTest], update: Update) -> error::Result<Project> {
 
   let source_dir = cargo::manifest_dir()?;
   let source_manifest = dependencies::get_manifest(&source_dir)?;
+
+  // Reject unusable inputs before synthesizing bin targets. Cargo may reject
+  // an entire batch if its manifest points to a missing case source.
+  for expanded in tests.iter_mut().filter(|expanded| expanded.error.is_none()) {
+    expanded.error = check_source(&source_dir, &expanded.test.path).err();
+  }
 
   let mut features = features::find();
 
@@ -322,6 +335,7 @@ fn prepare(tests: &[ExpandedTest], update: Update) -> error::Result<Project> {
     path_dependencies,
     manifest,
     keep_going: KeepGoing::No,
+    rustc_threads: RustcThreads::CompilerDefault,
   })
 }
 
@@ -379,21 +393,22 @@ fn retain_known_features(features: &mut Option<Vec<String>>, manifest: &Manifest
   clippy::single_call_fn,
   reason = "project materialization writes the generated crate and completes dependency preparation before case compilation begins"
 )]
-fn write(project: &mut Project) -> error::Result<()> {
+fn write(project: &mut Project, dependency_output: DependencyOutput) -> error::Result<()> {
   let manifest_toml = toml::to_string(&project.manifest).map_err(ProjectError::TomlSer)?;
   fs::write(path!(project.dir / "Cargo.toml"), manifest_toml).map_err(SysError::Io)?;
 
   let main_rs = b"fn main() {}\n";
   fs::write(path!(project.dir / "main.rs"), &main_rs[..]).map_err(SysError::Io)?;
 
-  cargo::build_dependencies(project)?;
+  cargo::build_dependencies(project, dependency_output)?;
 
   Ok(())
 }
 
 /// Builds the generated project's [`Manifest`]: merges the crate's deps and
 /// dev-deps, adds a path dependency on the crate under test, copies the
-/// workspace `[patch]`/`[replace]`, and registers one `[[bin]]` per test file.
+/// workspace profiles, patches and replacements, and registers one `[[bin]]`
+/// per test file.
 #[allow(
   clippy::single_call_fn,
   reason = "manifest synthesis owns dependency merging, target registration, feature pruning, and workspace inheritance as one \
@@ -436,8 +451,19 @@ fn make_manifest(
 
   let features = prune_features(source_manifest.features, &dependencies, &targets, has_lib_target, &crate_name);
 
+  let mut workspace_dependencies = workspace_manifest.workspace.dependencies;
+  workspace_dependencies
+    .retain(|name, _dependency| dependencies_named(name, &dependencies, &targets).any(|dependency| dependency.workspace));
+
+  let mut cargo_features = source_manifest.cargo_features;
+  for feature in workspace_manifest.cargo_features {
+    if !cargo_features.contains(&feature) {
+      cargo_features.push(feature);
+    }
+  }
+
   let mut manifest = Manifest {
-    cargo_features: source_manifest.cargo_features,
+    cargo_features,
     package: Package {
       name: project_name.to_owned(),
       version: "0.0.0".to_owned(),
@@ -450,10 +476,10 @@ fn make_manifest(
     target: targets,
     bins: Vec::new(),
     workspace: Some(Workspace {
-      dependencies: workspace_manifest.workspace.dependencies,
+      dependencies: workspace_dependencies,
     }),
-    // Within a workspace, only the [patch] and [replace] sections in
-    // the workspace root's Cargo.toml are applied by Cargo.
+    // Cargo applies these tables from the workspace root.
+    profile: workspace_manifest.profile,
     patch: workspace_manifest.patch,
     replace: workspace_manifest.replace,
   };
@@ -538,7 +564,7 @@ fn prune_features(
   for (feature, enables) in &mut features {
     enables.retain(|en| {
       en.strip_prefix("dep:")
-        .is_some_and(|dep_name| is_optional_dependency(dep_name, dependencies, targets))
+        .is_some_and(|dep_name| dependencies_named(dep_name, dependencies, targets).any(|dependency| dependency.optional))
     });
     if has_lib_target {
       drop(enables.splice(0..0, iter::once(format!("{crate_name}/{feature}"))));
@@ -547,25 +573,17 @@ fn prune_features(
   features
 }
 
-/// Whether `dep_name` names an optional dependency, in either the top-level
-/// dependencies or any `[target.*]` table.
-#[allow(
-  clippy::single_call_fn,
-  reason = "optional-dependency classification searches both top-level and target-specific Cargo dependency domains"
-)]
-fn is_optional_dependency(dep_name: &str, dependencies: &Map<String, Dependency>, targets: &Map<String, TargetDependencies>) -> bool {
-  is_optional(dependencies.get(dep_name)) || targets.values().any(|target| is_optional(target.dependencies.get(dep_name)))
-}
-
-/// Whether a looked-up dependency entry is present and marked `optional = true`.
-const fn is_optional(dependency: Option<&Dependency>) -> bool {
-  matches!(
-    dependency,
-    Some(&Dependency {
-      optional: true,
-      ..
-    })
-  )
+/// Visits every declaration of a dependency name across the merged top-level
+/// and target-specific dependency tables.
+fn dependencies_named<'manifest>(
+  name: &'manifest str,
+  dependencies: &'manifest Map<String, Dependency>,
+  targets: &'manifest Map<String, TargetDependencies>,
+) -> impl Iterator<Item = &'manifest Dependency> {
+  dependencies
+    .get(name)
+    .into_iter()
+    .chain(targets.values().filter_map(move |target| target.dependencies.get(name)))
 }
 
 /// The batched fast path: builds all `compile_fail` bins at once with
@@ -584,7 +602,7 @@ fn run_all(
   cases: &mut Vec<CaseReport>,
 ) -> error::Result<()> {
   let mut path_map = Map::new();
-  for expanded in &tests {
+  for expanded in tests.iter().filter(|expanded| expanded.error.is_none()) {
     let src_path = CanonicalPath::new(&project.source_dir.join(&expanded.test.path));
     let _previous = path_map.insert(src_path, (&expanded.name, &expanded.test));
   }
@@ -602,7 +620,7 @@ fn run_all(
     } = expanded;
     let outcome = if let Some(error) = maybe_error {
       Err(error)
-    } else if let Err(error) = check_exists(&case.path) {
+    } else if let Err(error) = check_source(&project.source_dir, &case.path) {
       Err(error)
     } else {
       let src_path = CanonicalPath::new(&project.source_dir.join(&case.path));
@@ -624,7 +642,7 @@ impl Test {
               policy"
   )]
   fn evaluate(&self, project: &Project, name: &Name) -> error::Result<Outcome> {
-    check_exists(&self.path)?;
+    check_source(&project.source_dir, &self.path)?;
 
     let mut path_map = Map::new();
     let src_path = CanonicalPath::new(&project.source_dir.join(&self.path));
@@ -807,15 +825,14 @@ fn overwrite_snapshot(stderr_path: PathBuf, preferred: &str) -> error::Result<Ou
   })))
 }
 
-/// Confirms the test source file exists, returning a descriptive error if not.
-fn check_exists(path: &Path) -> error::Result<()> {
-  if path.exists() {
-    return Ok(());
+/// Resolve a registered source the same way Cargo does and retain the original
+/// path in any error reported to the caller.
+fn check_source(source_dir: &Directory, path: &Path) -> error::Result<()> {
+  let metadata = fs::metadata(source_dir.join(path)).map_err(|source| SysError::Open(path.to_owned(), source))?;
+  if metadata.is_dir() {
+    return Err(SysError::Open(path.to_owned(), io::Error::from(io::ErrorKind::IsADirectory)).into());
   }
-  match File::open(path) {
-    Ok(_) => Ok(()),
-    Err(err) => Err(SysError::Open(path.to_owned(), err).into()),
-  }
+  Ok(())
 }
 
 /// Restricts `tests` to those selected by a `trybuild=<filter>` command-line
@@ -892,8 +909,8 @@ impl TrybuildFilters {
 mod tests {
   /// Library and binary dependency merges with the source directory.
   type DependencyMerges = (Directory, Map<String, Dependency>, Map<String, Dependency>);
-  /// Present and missing sources and their native existence-check results.
-  type ExistenceObservations = (TempDir, [error::Result<()>; 2]);
+  /// The fixture directory and the outcomes of validating its registered paths.
+  type SourceObservations = (TempDir, [error::Result<()>; 3]);
   use std::io;
   /// Snapshot transitions, resulting contents, and their workspace.
   type SnapshotObservations = (TempDir, [error::Result<Outcome>; 3], io::Result<String>);
@@ -913,6 +930,7 @@ mod tests {
   use super::*;
   use crate::internal::build::cargo::BuildTarget;
   use crate::internal::test_support::TestResult;
+  use crate::internal::test_support::generated_manifest_fixture;
 
   fn expanded(path: impl Into<PathBuf>, expected: Expected) -> ExpandedTest {
     ExpandedTest {
@@ -1045,23 +1063,10 @@ mod tests {
   #[test]
   fn retain_known_features_drops_unknown_active_features() -> TestResult<FeatureRetention> {
     let manifest = Manifest {
-      cargo_features: Vec::new(),
-      package:        Package {
-        name:     "trybuild-tests".to_owned(),
-        version:  "0.0.0".to_owned(),
-        edition:  Edition::default(),
-        resolver: None,
-        publish:  false,
-      },
-      features:       [("diff".to_owned(), Vec::new()), ("serde".to_owned(), Vec::new())]
+      features: [("diff".to_owned(), Vec::new()), ("serde".to_owned(), Vec::new())]
         .into_iter()
         .collect(),
-      dependencies:   Map::new(),
-      target:         Map::new(),
-      bins:           Vec::new(),
-      workspace:      None,
-      patch:          Map::new(),
-      replace:        Map::new(),
+      ..generated_manifest_fixture("trybuild-tests")
     };
     let mut features = Some(vec!["diff".to_owned(), "unknown".to_owned(), "serde".to_owned()]);
 
@@ -1249,22 +1254,21 @@ mod tests {
   }
 
   #[test]
-  fn check_exists_accepts_files_and_reports_missing_paths() -> TestResult<ExistenceObservations> {
-    let fixture = TempDir::new("check-exists")?;
-    let present = fixture.child("present.rs");
-    fs::write(&present, "fn main() {}\n").map_err(|source| TestFailure::Io {
-      context: "present fixture can be written",
-      source,
-    })?;
-    let missing = fixture.child("missing.rs");
-
-    let outcomes = [check_exists(&present), check_exists(&missing)];
+  fn check_source_resolves_from_the_crate_root_and_preserves_rejected_paths() -> TestResult<SourceObservations> {
+    let fixture = TempDir::new("check-source")?;
+    fs::write(fixture.child("present.rs"), "fn main() {}\n")?;
+    fs::create_dir_all(fixture.child("directory.rs"))?;
+    let root = Directory::new(fixture.path());
+    let outcomes = ["present.rs", "missing.rs", "directory.rs"].map(|name| check_source(&root, Path::new(name)));
     ensure_that(
       (fixture, outcomes),
-      "existence checks accept files and retain missing-path errors",
-      |observation| {
-        let checked_outcomes = &observation.1;
-        matches!(checked_outcomes, [Ok(()), Err(_)])
+      "a crate-relative file is usable and native failures retain each rejected registration",
+      |checked| {
+        matches!(checked.1, [Ok(()),
+          Err(crate::TryBuildError::Sys(SysError::Open(ref missing, ref absent))),
+          Err(crate::TryBuildError::Sys(SysError::Open(ref directory, ref is_directory)))
+        ] if missing == Path::new("missing.rs") && absent.kind() == io::ErrorKind::NotFound
+          && directory == Path::new("directory.rs") && is_directory.kind() == io::ErrorKind::IsADirectory)
       },
     )
     .map(drop)
@@ -1342,6 +1346,35 @@ mod tests {
           && checked_without_lib
             .get("feat")
             .is_some_and(|enables| enables == &["dep:top", "dep:targeted"])
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
+  }
+
+  #[test]
+  fn make_manifest_keeps_distinct_cargo_features_for_workspace_profiles() -> TestResult<(TempDir, error::Result<Manifest>)> {
+    let fixture = TempDir::new("workspace-profile-features")?;
+    let workspace = Directory::new(fixture.path());
+    fs::write(
+      workspace.join("Cargo.toml"),
+      "cargo-features = [\"profile-rustflags\", \"codegen-backend\"]\n[profile.dev]\nrustflags = [\"-Cdebuginfo=1\"]\n",
+    )?;
+    let source_dir = Directory::new(fixture.child("member"));
+    let mut source = dependencies::Manifest::default();
+    source.package.name = "demo".to_owned();
+    source.cargo_features = vec!["per-package-target".to_owned(), "profile-rustflags".to_owned()];
+    let generated = make_manifest(&workspace, "demo-tests", &source_dir, &[], &[], source);
+
+    ensure_that(
+      (fixture, generated),
+      "workspace profiles and their Cargo features survive synthesis",
+      |checked| {
+        checked.1.as_ref().is_ok_and(|manifest| {
+          let expected_flags = toml::Value::Array(vec![toml::Value::String("-Cdebuginfo=1".to_owned())]);
+          manifest.cargo_features == ["per-package-target", "profile-rustflags", "codegen-backend"]
+            && manifest.profile.get("dev").and_then(|dev| dev.get("rustflags")) == Some(&expected_flags)
+        })
       },
     )
     .map(drop)

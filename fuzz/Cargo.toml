@@ -1,7 +1,7 @@
 [package]
 name = "fuzz"
 publish = false
-version = "1.0.120"
+version = "1.0.126"
 authors = ["David Tolnay <dtolnay@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"

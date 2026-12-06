@@ -15,6 +15,7 @@ use toml::de::Error as TomlDeError;
 use toml::ser::Error as TomlSerError;
 
 use self::manifest::Manifest;
+use self::rustflags::RustcThreads;
 use crate::internal::model::PathDependency;
 use crate::internal::sys::directory::Directory;
 use crate::internal::sys::env::Update;
@@ -66,6 +67,8 @@ pub(in crate::internal) struct Project {
   pub manifest:          Manifest,
   /// Whether the installed cargo supports `--keep-going` (enables batched builds).
   pub keep_going:        KeepGoing,
+  /// The thread policy used for dependency and test compilation.
+  pub rustc_threads:     RustcThreads,
 }
 
 /// Which kinds of test case were registered, replacing the former pair of

@@ -19,7 +19,7 @@ use crate::internal::project::dependencies::TargetDependencies;
 /// The generated project's `Cargo.toml`, ready to serialize to disk.
 #[derive(Serialize, Debug)]
 pub(in crate::internal) struct Manifest {
-  /// Unstable `cargo-features` forwarded from the crate under test.
+  /// Unstable `cargo-features` from the crate under test and the workspace root.
   #[serde(rename = "cargo-features", skip_serializing_if = "Vec::is_empty")]
   pub cargo_features: Vec<String>,
   /// The `[package]` table.
@@ -39,6 +39,9 @@ pub(in crate::internal) struct Manifest {
   /// carrying inherited workspace dependencies.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub workspace:      Option<Workspace>,
+  /// The `[profile]` table copied from the workspace root.
+  #[serde(skip_serializing_if = "toml::Table::is_empty")]
+  pub profile:        toml::Table,
   /// The `[patch]` tables copied from the workspace root.
   #[serde(serialize_with = "serialize_patch", skip_serializing_if = "empty_patch")]
   pub patch:          Map<String, RegistryPatch>,
@@ -161,6 +164,7 @@ mod tests {
         path: PathBuf::from("tests/ui/case.rs"),
       }],
       workspace:      None,
+      profile:        toml::Table::new(),
       patch:          Map::new(),
       replace:        Map::new(),
     };

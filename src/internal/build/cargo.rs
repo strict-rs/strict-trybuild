@@ -2,9 +2,11 @@
 //! synthesized test binaries, running pass-tests, and reading `cargo metadata`.
 
 use std::env;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
+use std::io::IsTerminal as _;
 use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
@@ -27,6 +29,7 @@ use crate::internal::model::Name;
 use crate::internal::project::KeepGoing;
 use crate::internal::project::Project;
 use crate::internal::project::rustflags;
+use crate::internal::project::rustflags::RustcThreads;
 use crate::internal::sys::SysError;
 use crate::internal::sys::directory::Directory;
 
@@ -59,15 +62,26 @@ pub(in crate::internal) struct BuildTarget {
   pub crate_types: Vec<String>,
 }
 
+/// Where to send the captured stderr of the one-time dependency build.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::internal) enum DependencyOutput {
+  /// Retain stderr for typed setup errors without writing to the terminal.
+  Capture,
+  /// Retain stderr and replay it to the human runner's output stream.
+  Replay,
+}
+
 /// Deterministic Cargo request planner and executor.
 #[derive(Debug)]
 struct CargoContext<E> {
   /// Shared process capability.
-  executor:            E,
+  executor: E,
   /// Cargo program selected by the host or a deterministic test.
-  program:             OsString,
-  /// Host `RUSTFLAGS` value incorporated into generated `--config` arguments.
-  inherited_rustflags: Option<OsString>,
+  program:  OsString,
+  /// Whether the selected host compiler flags enable coverage instrumentation.
+  coverage: bool,
+  /// Whether replayed Cargo stderr should request terminal colors.
+  color:    bool,
 }
 
 impl<E> CargoContext<E>
@@ -88,12 +102,21 @@ where
 
   /// Construct a project Cargo request with trybuild's deterministic environment
   /// and Rust flags.
-  fn project_request<I, S>(&self, project: &Project, extra_rustflags: &[&'static str], arguments: I) -> ProcessRequest
+  fn project_request<I, S>(&self, project: &Project, arguments: I) -> ProcessRequest
   where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
   {
-    let rustflags = rustflags::toml_from(self.inherited_rustflags.clone(), extra_rustflags);
+    self.project_request_with_flags(project, project.rustc_threads.flags(), arguments)
+  }
+
+  /// Build a request using either the ordinary compile flags or the probe flags.
+  fn project_request_with_flags<I, S>(&self, project: &Project, extra_rustflags: &[&'static str], arguments: I) -> ProcessRequest
+  where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+  {
+    let rustflags = rustflags::toml_from(self.coverage, extra_rustflags);
     let mut request = self.raw_request(
       [
         OsString::from("--offline"),
@@ -104,6 +127,11 @@ where
       .chain(arguments.into_iter().map(Into::into)),
     );
     configure_project_process(&mut request, project);
+    // Cargo gives encoded host flags precedence over the project's --config.
+    // The only inherited setting for compilation is coverage, selected above.
+    request.environment.push(EnvironmentChange::Remove {
+      name: "CARGO_ENCODED_RUSTFLAGS".into(),
+    });
     request
   }
 
@@ -135,10 +163,27 @@ fn configure_project_process(request: &mut ProcessRequest, project: &Project) {
 /// Build a production Cargo context from current host observations.
 fn system_cargo() -> CargoContext<SystemEffects> {
   CargoContext {
-    executor:            SystemEffects,
-    program:             env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")),
-    inherited_rustflags: env::var_os("RUSTFLAGS"),
+    executor: SystemEffects,
+    program:  env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")),
+    coverage: rustflags::coverage_enabled(
+      env::var_os("CARGO_ENCODED_RUSTFLAGS").as_deref(),
+      env::var_os("RUSTFLAGS").as_deref(),
+    ),
+    color:    supports_color(
+      io::stderr().is_terminal(),
+      env::var_os("NO_COLOR").as_deref(),
+      env::var_os("TERM").as_deref(),
+    ),
   }
+}
+
+/// Restore Cargo's color when its stderr is piped to a color-capable terminal.
+#[allow(
+  clippy::single_call_fn,
+  reason = "color selection applies the same terminal policy to live system observations and controlled terminal facts"
+)]
+fn supports_color(is_terminal: bool, no_color: Option<&OsStr>, term: Option<&OsStr>) -> bool {
+  is_terminal && no_color.is_none_or(OsStr::is_empty) && term != Some(OsStr::new("dumb"))
 }
 
 /// Locates the crate-under-test's manifest directory.
@@ -191,8 +236,8 @@ fn find_manifest_dir(mut dir: Directory) -> error::Result<Directory> {
   clippy::single_call_fn,
   reason = "dependency preparation binds production Cargo execution to lockfile seeding, keep-going detection, and suite cleanup"
 )]
-pub(in crate::internal) fn build_dependencies(project: &mut Project) -> Result<()> {
-  build_dependencies_with(&system_cargo(), project)
+pub(in crate::internal) fn build_dependencies(project: &mut Project, dependency_output: DependencyOutput) -> Result<()> {
+  build_dependencies_with(&system_cargo(), project, dependency_output)
 }
 
 /// Execute dependency preparation through an injected Cargo context.
@@ -200,7 +245,7 @@ pub(in crate::internal) fn build_dependencies(project: &mut Project) -> Result<(
   clippy::single_call_fn,
   reason = "injected dependency preparation defines the ordered Cargo request protocol and its terminal failure boundary"
 )]
-fn build_dependencies_with<E>(cargo: &CargoContext<E>, project: &mut Project) -> Result<()>
+fn build_dependencies_with<E>(cargo: &CargoContext<E>, project: &mut Project, dependency_output: DependencyOutput) -> Result<()>
 where
   E: ProcessExecutor,
 {
@@ -218,20 +263,29 @@ where
       if err.kind() == io::ErrorKind::NotFound {
         // Best-effort: a failure surfaces from the build invocation below.
         // Captured (not inherited) so `try_run` writes nothing to the terminal.
-        let request = cargo.project_request(project, &[], [OsString::from("generate-lockfile")]);
+        let request = cargo.project_request(project, ["generate-lockfile"]);
         let _generated = cargo.execute(&request);
       }
     }
   }
 
-  let mut arguments = vec![OsString::from(if project.selected.has_pass() { "build" } else { "check" })];
-  arguments.extend(target().into_iter().map(OsString::from));
-  arguments.extend([OsString::from("--bin"), OsString::from(project.name.as_str())]);
-  arguments.extend(features(project).into_iter().map(OsString::from));
-  let request = cargo.project_request(project, &[], arguments);
+  let mut options = target();
+  options.extend(["--bin", project.name.as_str()]);
+  let features = features(project);
+  options.extend(features.iter().map(String::as_str));
 
-  // Captured rather than inherited so the typed core stays terminal-free; a
-  // failure carries cargo's output as data instead of leaking it.
+  project.rustc_threads = probe_rustc_threads(cargo, project, &options);
+  let verb = if project.selected.has_pass() { "build" } else { "check" };
+  let mut request = cargo.project_request(project, iter::once(verb).chain(options));
+  if matches!(dependency_output, DependencyOutput::Replay) {
+    request.stderr = OutputPolicy::CaptureAndReplay;
+    if cargo.color {
+      request.arguments.push(r#"--config=term.color="always""#.into());
+    }
+  }
+
+  // Both modes pipe stderr so Cargo cannot infer a second diagnostic width
+  // from the terminal. A failed build still carries the captured diagnostic.
   let output = cargo.execute(&request)?;
   if !output.status.success() {
     return Err(BuildError::DependencyBuild(Box::new(BuildOutput {
@@ -255,7 +309,7 @@ where
 
   // Best-effort suite-level clean: dependency artifacts remain reusable, while
   // stale generated-package diagnostics from a prior run are cleared once.
-  let mut clean_request = cargo.project_request(project, &[], [
+  let mut clean_request = cargo.project_request(project, [
     OsString::from("clean"),
     OsString::from("--package"),
     OsString::from(project.name.as_str()),
@@ -266,6 +320,35 @@ where
   let _cleaned = cargo.execute(&clean_request);
 
   Ok(())
+}
+
+/// Probe with the same target and features as the placeholder build. Run the
+/// probe first so every actual compile agrees on flags and reuses its artifacts.
+#[allow(
+  clippy::single_call_fn,
+  reason = "compiler thread probing distinguishes a compiler that accepts the thread flag from one that rejects the probe"
+)]
+fn probe_rustc_threads<E>(cargo: &CargoContext<E>, project: &Project, options: &[&str]) -> RustcThreads
+where
+  E: ProcessExecutor,
+{
+  let mut request = cargo.project_request_with_flags(
+    project,
+    rustflags::THREAD_PROBE_FLAGS,
+    iter::once("rustc").chain(options.iter().copied()).chain(["--color=never"]),
+  );
+  request.stdout = OutputPolicy::Discard;
+  let supported = cargo.execute(&request).is_ok_and(|output| {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    !output.status.success()
+      && stderr.contains("unknown print request: `xxx`")
+      && !stderr.contains("the option `Z` is only accepted on the nightly compiler")
+  });
+  if supported {
+    RustcThreads::Single
+  } else {
+    RustcThreads::CompilerDefault
+  }
 }
 
 /// Builds (or checks) a single named test bin, capturing its JSON diagnostics.
@@ -290,7 +373,7 @@ where
   E: ProcessExecutor,
 {
   let arguments = build_arguments(project, BuildSelection::Named(name), false);
-  let request = cargo.project_request(project, &["--diagnostic-width=140"], arguments);
+  let request = cargo.project_request(project, arguments);
   cargo.execute(&request)
 }
 
@@ -318,7 +401,7 @@ where
   E: ProcessExecutor,
 {
   let arguments = build_arguments(project, BuildSelection::All, true);
-  let request = cargo.project_request(project, &["--diagnostic-width=140"], arguments);
+  let request = cargo.project_request(project, arguments);
   cargo.execute(&request)
 }
 
@@ -380,7 +463,7 @@ where
   arguments.extend([OsString::from("--bin"), name.as_ref().to_os_string()]);
   arguments.extend(features(project).into_iter().map(OsString::from));
   arguments.extend([OsString::from("--quiet"), OsString::from("--color=never")]);
-  cargo.project_request(project, &[], arguments)
+  cargo.project_request(project, arguments)
 }
 
 /// Runs `cargo metadata --no-deps` and deserializes the [`Metadata`] trybuild
@@ -499,9 +582,11 @@ mod tests {
   use std::path::PathBuf;
   use std::result::Result as StdResult;
 
+  use strict_test_support::ComparisonFailure;
   use strict_test_support::RecordingEffects;
   use strict_test_support::TempDir;
   use strict_test_support::TestFailure;
+  use strict_test_support::ensure_eq;
   use strict_test_support::ensure_that;
   use strict_test_support::process_output;
 
@@ -513,25 +598,37 @@ mod tests {
   use crate::internal::project::KeepGoing;
   use crate::internal::project::Selected;
   use crate::internal::project::manifest::Bin;
-  use crate::internal::project::manifest::Edition;
   use crate::internal::project::manifest::Manifest;
-  use crate::internal::project::manifest::Package;
   use crate::internal::sys::env::Update;
   use crate::internal::test_support::TestError;
   use crate::internal::test_support::TestResult;
+  use crate::internal::test_support::generated_manifest_fixture;
 
   /// Completed build, its parsed artifacts, and optional direct execution.
   type ExecutableObservation = (TempDir, Result<ProcessOutput>, Option<ParsedOutputs>, Option<Result<ProcessOutput>>);
   /// Complete request grammar and native process output.
   type SingleBuildObservation = (TempDir, Project, Result<ProcessOutput>, Vec<ProcessRequest>, Vec<OsString>);
-  /// One keep-going preparation scenario with every emitted request.
-  type PreparationObservation = (Project, Result<()>, Vec<ProcessRequest>, KeepGoing);
   /// Run and metadata operations with their shared project and request sequence.
   type RunMetadataObservation = (TempDir, Project, Result<ProcessOutput>, Result<Metadata>, Vec<ProcessRequest>);
   /// The temporary manifest root and the original discovery result.
   type ManifestDiscovery = (TempDir, error::Result<Directory>);
   /// A real dependency build, its project state, and its native outcome.
   type DependencyBuildObservation = (TempDir, Project, Result<()>);
+  /// The actual and expected color decisions survive an assertion failure.
+  type ColorFailure = ComparisonFailure<[bool; 5], [bool; 5]>;
+
+  /// The complete request sequence and its observed project and process outcomes.
+  #[derive(Debug)]
+  struct PreparationObservation {
+    /// Project state after compiler and keep-going detection.
+    project:     Project,
+    /// The native dependency-preparation result.
+    preparation: Result<()>,
+    /// Named and batched build outputs and the Cargo-run fallback output.
+    builds:      [Result<ProcessOutput>; 3],
+    /// Requests recorded across preparation and all build entry points.
+    requests:    Vec<ProcessRequest>,
+  }
 
   fn project(fixture: &TempDir, project_name: &str, selected: Selected, features: Option<Vec<String>>) -> Project {
     Project {
@@ -545,35 +642,25 @@ mod tests {
       workspace: Directory::new(fixture.child("workspace")),
       path_dependencies: Vec::new(),
       manifest: Manifest {
-        cargo_features: Vec::new(),
-        package:        Package {
-          name:     project_name.to_owned(),
-          version:  "0.0.0".to_owned(),
-          edition:  Edition::default(),
-          resolver: None,
-          publish:  false,
-        },
-        features:       iter::once(("extra".to_owned(), Vec::new())).collect(),
-        dependencies:   Map::new(),
-        target:         Map::new(),
-        bins:           vec![Bin {
+        features: iter::once(("extra".to_owned(), Vec::new())).collect(),
+        bins: vec![Bin {
           name: Name(project_name.to_owned()),
           path: PathBuf::from("main.rs"),
         }],
-        workspace:      None,
-        patch:          Map::new(),
-        replace:        Map::new(),
+        ..generated_manifest_fixture(project_name)
       },
       keep_going: KeepGoing::No,
+      rustc_threads: RustcThreads::CompilerDefault,
     }
   }
 
   /// Build the deterministic Cargo capability used by request-planning tests.
-  fn recording_cargo(recorder: &RecordingEffects, inherited_rustflags: Option<OsString>) -> CargoContext<RecordingEffects> {
+  fn recording_cargo(recorder: &RecordingEffects, coverage: bool) -> CargoContext<RecordingEffects> {
     CargoContext {
       executor: recorder.clone(),
       program: OsString::from("cargo-fixture"),
-      inherited_rustflags,
+      coverage,
+      color: false,
     }
   }
 
@@ -592,6 +679,9 @@ mod tests {
         name: ref incremental_name,
         value: ref incremental,
       },
+      EnvironmentChange::Remove {
+        name: ref removed_encoded_name,
+      },
     ] = request.environment.as_slice()
     else {
       return false;
@@ -604,6 +694,7 @@ mod tests {
       removed_name.as_os_str(),
       incremental_name.as_os_str(),
       incremental.as_os_str(),
+      removed_encoded_name.as_os_str(),
     ) == (
       Some(project.dir.as_ref()),
       OsStr::new("CARGO_TARGET_DIR"),
@@ -611,6 +702,7 @@ mod tests {
       OsStr::new("RUSTFLAGS"),
       OsStr::new("CARGO_INCREMENTAL"),
       OsStr::new("0"),
+      OsStr::new("CARGO_ENCODED_RUSTFLAGS"),
     )
   }
 
@@ -670,7 +762,7 @@ path = "main.rs"
     context: &'static str,
     expected: impl FnOnce(&DependencyBuildObservation) -> bool,
   ) -> StdResult<DependencyBuildObservation, TestError<DependencyBuildObservation>> {
-    let outcome = build_dependencies(&mut project);
+    let outcome = build_dependencies(&mut project, DependencyOutput::Capture);
     ensure_that((fixture, project, outcome), context, expected).map_err(Into::into)
   }
 
@@ -783,12 +875,12 @@ path = "main.rs"
       source,
     })?;
     let recorder = RecordingEffects::default();
-    recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
-    recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
-    recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
-    let cargo = recording_cargo(&recorder, None);
+    for status in [1, 0, 0, 0] {
+      recorder.queue_process_result(Ok(process_output(status, Vec::new(), Vec::new())?));
+    }
+    let cargo = recording_cargo(&recorder, false);
 
-    let outcome = build_dependencies_with(&cargo, &mut project);
+    let outcome = build_dependencies_with(&cargo, &mut project, DependencyOutput::Capture);
     let requests = recorder.process_requests();
     ensure_that(
       (fixture, project, outcome, requests),
@@ -797,7 +889,7 @@ path = "main.rs"
         let checked_project = &observation.1;
         let checked_outcome = &observation.2;
         let checked_requests = &observation.3;
-        checked_outcome.is_ok() && checked_project.dir.join("Cargo.lock").is_dir() && checked_requests.len() == 3
+        checked_outcome.is_ok() && checked_project.dir.join("Cargo.lock").is_dir() && checked_requests.len() == 4
       },
     )
     .map(drop)
@@ -906,11 +998,11 @@ path = "main.rs"
     let project = project(&fixture, "demo-tests", Selected::CompileFailOnly, Some(vec!["extra".to_owned()]));
     let recorder = RecordingEffects::default();
     recorder.queue_process_result(Ok(process_output(0, b"json".to_vec(), Vec::new())?));
-    let cargo = recording_cargo(&recorder, Some(OsString::from("-C instrument-coverage")));
+    let cargo = recording_cargo(&recorder, true);
 
     let output = build_test_with(&cargo, &project, &Name("case-name".to_owned()));
     let requests = recorder.process_requests();
-    let rustflags = rustflags::toml_from(Some(OsString::from("-C instrument-coverage")), &["--diagnostic-width=140"]);
+    let rustflags = rustflags::toml_from(true, &[]);
     let mut expected_arguments = vec![
       OsString::from("--offline"),
       OsString::from(format!("--config=build.rustflags={rustflags}")),
@@ -955,7 +1047,7 @@ path = "main.rs"
     let project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
     let recorder = RecordingEffects::default();
     recorder.queue_process_result(Ok(process_output(101, b"compiler-json".to_vec(), b"compiler-stderr".to_vec())?));
-    let cargo = recording_cargo(&recorder, None);
+    let cargo = recording_cargo(&recorder, false);
 
     let output = build_all_tests_with(&cargo, &project);
     let requests = recorder.process_requests();
@@ -983,10 +1075,11 @@ path = "main.rs"
     let fixture = TempDir::new("dependency-terminal-failure")?;
     let mut project = dependency_project_with_workspace_lockfile(&fixture, "")?;
     let recorder = RecordingEffects::default();
+    recorder.queue_process_result(Ok(process_output(1, Vec::new(), b"unsupported compiler flag".to_vec())?));
     recorder.queue_process_result(Ok(process_output(101, Vec::new(), b"dependency failed".to_vec())?));
-    let cargo = recording_cargo(&recorder, None);
+    let cargo = recording_cargo(&recorder, false);
 
-    let outcome = build_dependencies_with(&cargo, &mut project);
+    let outcome = build_dependencies_with(&cargo, &mut project, DependencyOutput::Capture);
     let requests = recorder.process_requests();
     ensure_that(
       (fixture, outcome, requests),
@@ -994,7 +1087,8 @@ path = "main.rs"
       |observation| {
         let checked_outcome = &observation.1;
         let checked_requests = &observation.2;
-        checked_outcome.is_err() && checked_requests.len() == 1
+        matches!(checked_outcome, Err(BuildError::DependencyBuild(failure)) if failure.output == "dependency failed")
+          && checked_requests.len() == 2
       },
     )
     .map(drop)
@@ -1002,53 +1096,141 @@ path = "main.rs"
   }
 
   #[test]
-  fn dependency_preparation_interprets_keep_going_in_both_directions() -> TestResult<(TempDir, Vec<PreparationObservation>)> {
-    let fixture = TempDir::new("dependency-keep-going")?;
-    let workspace = fixture.child("workspace");
-    let generated = fixture.child("project");
-    fs::create_dir_all(&workspace).map_err(|source| TestFailure::Io {
-      context: "the workspace fixture directory must exist",
-      source,
-    })?;
-    fs::write(workspace.join("Cargo.lock"), "").map_err(|source| TestFailure::Io {
-      context: "the workspace lockfile must suppress lockfile generation",
-      source,
-    })?;
-    fs::create_dir_all(&generated).map_err(|source| TestFailure::Io {
-      context: "the generated project directory must exist",
-      source,
-    })?;
-
+  fn dependency_preparation_applies_the_probe_result_to_every_build() -> TestResult<(TempDir, Vec<PreparationObservation>)> {
+    let fixture = TempDir::new("dependency-probes")?;
     let mut observations = Vec::new();
-    for (probe_code, expected) in [(0, KeepGoing::Yes), (1, KeepGoing::No)] {
-      let mut project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
+    for (thread_diagnostic, keep_going_status, stderr) in [
+      ("unknown print request: `xxx`", 0, DependencyOutput::Replay),
+      (
+        "unknown print request: `xxx`\nthe option `Z` is only accepted on the nightly compiler",
+        1,
+        DependencyOutput::Capture,
+      ),
+    ] {
+      let mut project = dependency_project_with_workspace_lockfile(&fixture, "")?;
+      project.features = Some(vec!["extra".to_owned()]);
       let recorder = RecordingEffects::default();
-      recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
-      recorder.queue_process_result(Ok(process_output(probe_code, Vec::new(), Vec::new())?));
-      recorder.queue_process_result(Ok(process_output(0, Vec::new(), Vec::new())?));
-      let cargo = recording_cargo(&recorder, None);
-      let outcome = build_dependencies_with(&cargo, &mut project);
-      observations.push((project, outcome, recorder.process_requests(), expected));
+      recorder.queue_process_result(Ok(process_output(1, Vec::new(), thread_diagnostic.as_bytes().to_vec())?));
+      for status in [0, keep_going_status, 0, 0, 0, 0] {
+        recorder.queue_process_result(Ok(process_output(status, Vec::new(), Vec::new())?));
+      }
+      let mut cargo = recording_cargo(&recorder, true);
+      cargo.color = true;
+      let preparation = build_dependencies_with(&cargo, &mut project, stderr);
+      let name = Name("case-name".to_owned());
+      let builds = [
+        build_test_with(&cargo, &project, &name),
+        build_all_tests_with(&cargo, &project),
+        run_test_with(&cargo, &project, &name, None),
+      ];
+      observations.push(PreparationObservation {
+        project,
+        preparation,
+        builds,
+        requests: recorder.process_requests(),
+      });
     }
     ensure_that(
       (fixture, observations),
-      "both keep-going outcomes preserve build, probe, cleanup ordering and output policies",
-      |observation| {
-        let checked_observations = &observation.1;
-
-        checked_observations
-          .iter()
-          .all(|&(ref project, ref outcome, ref requests, expected)| {
-            outcome.is_ok()
-              && project.keep_going == expected
-              && matches!(requests.as_slice(), [_, probe, clean]
-          if probe.stdout == OutputPolicy::Discard && probe.stderr == OutputPolicy::Discard
-          && clean.stdout == OutputPolicy::Discard && clean.stderr == OutputPolicy::Discard)
-          })
+      "a supported compiler gets consistent flags and a rejecting compiler keeps its default",
+      |checked| {
+        let expected = [
+          (RustcThreads::Single, KeepGoing::Yes, OutputPolicy::CaptureAndReplay),
+          (RustcThreads::CompilerDefault, KeepGoing::No, OutputPolicy::Capture),
+        ];
+        checked.1.len() == expected.len()
+          && checked
+            .1
+            .iter()
+            .zip(expected)
+            .all(|(observation, (threads, keep_going, dependency_stderr))| {
+              preparation_matches(observation, threads, keep_going, dependency_stderr)
+            })
       },
     )
     .map(drop)
     .map_err(Into::into)
+  }
+
+  /// Verify the order, effective rustflags and stream handling of the recorded build requests.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "the request protocol is checked against the same independent expectations for supported and rejecting toolchains"
+  )]
+  fn preparation_matches(
+    observation: &PreparationObservation,
+    threads: RustcThreads,
+    keep_going: KeepGoing,
+    dependency_stderr: OutputPolicy,
+  ) -> bool {
+    let Ok(requests) = <&[ProcessRequest; 7]>::try_from(observation.requests.as_slice()) else {
+      return false;
+    };
+    let [thread_probe, dependencies, keep_going_probe, clean, named, batched, fallback] = requests.each_ref();
+    let probe_flags = rustflags::toml_from(true, rustflags::THREAD_PROBE_FLAGS);
+    let build_flags = rustflags::toml_from(true, threads.flags());
+    let has_color = dependencies
+      .arguments
+      .iter()
+      .any(|argument| argument == r#"--config=term.color="always""#);
+    let build_requests = [dependencies, keep_going_probe, clean, named, batched, fallback];
+    let actual_order = requests
+      .each_ref()
+      .map(|request| request.arguments.get(3).map(OsString::as_os_str));
+    let expected_order = ["rustc", "check", "check", "clean", "check", "check", "run"].map(|verb| Some(OsStr::new(verb)));
+    let actual_policy = (
+      observation.project.rustc_threads,
+      observation.project.keep_going,
+      dependencies.stderr,
+      has_color,
+    );
+    let expected_policy = (
+      threads,
+      keep_going,
+      dependency_stderr,
+      dependency_stderr == OutputPolicy::CaptureAndReplay,
+    );
+    observation.preparation.is_ok()
+      && observation.builds.iter().all(StdResult::is_ok)
+      && actual_order == expected_order
+      && actual_policy == expected_policy
+      && uses_flags(thread_probe, &probe_flags)
+      && thread_probe
+        .arguments
+        .array_windows::<2>()
+        .any(|arguments| arguments.each_ref().map(OsString::as_os_str) == [OsStr::new("--features"), OsStr::new("extra")])
+      && thread_probe.stderr == OutputPolicy::Capture
+      && keep_going_probe.arguments.iter().any(|argument| argument == "--keep-going")
+      && [keep_going_probe, clean]
+        .into_iter()
+        .all(|request| request.stdout == OutputPolicy::Discard && request.stderr == OutputPolicy::Discard)
+      && build_requests.into_iter().all(|request| uses_flags(request, &build_flags))
+  }
+
+  /// Compare both Cargo rustflags sources as complete arguments.
+  fn uses_flags(request: &ProcessRequest, flags: &toml::Value) -> bool {
+    request.arguments.starts_with(&[
+      "--offline".into(),
+      format!("--config=build.rustflags={flags}").into(),
+      format!("--config=target.{TARGET}.rustflags={flags}").into(),
+    ])
+  }
+
+  #[test]
+  fn dependency_color_respects_terminal_presence_and_opt_outs() -> StdResult<(), ColorFailure> {
+    let xterm = OsStr::new("xterm");
+    ensure_eq(
+      [
+        supports_color(true, None, Some(xterm)),
+        supports_color(true, Some(OsStr::new("")), None),
+        supports_color(false, None, Some(xterm)),
+        supports_color(true, Some(OsStr::new("1")), Some(xterm)),
+        supports_color(true, None, Some(OsStr::new("dumb"))),
+      ],
+      [true, true, false, false, false],
+      "dependency color follows upstream's terminal and opt-out policy",
+    )
+    .map(drop)
   }
 
   #[test]
@@ -1063,7 +1245,7 @@ path = "main.rs"
       fixture.path().display(),
     );
     recorder.queue_process_result(Ok(process_output(0, metadata_json.into_bytes(), Vec::new())?));
-    let cargo = recording_cargo(&recorder, None);
+    let cargo = recording_cargo(&recorder, false);
 
     let run_output = run_test_with(&cargo, &project, &Name("demo-tests".to_owned()), None);
     let metadata = metadata_with(&cargo);

@@ -17,6 +17,11 @@ mod tests {
   use strict_test_support::ensure_ok;
   use strict_test_support::ensure_that;
 
+  /// The standard output from the case that writes to both streams.
+  const PASS_STDOUT: &str = "Chars(['S', 'T', 'D', 'O', 'U', 'T'])";
+  /// The standard error from the same passing case.
+  const PASS_STDERR: &str = "Chars(['S', 'T', 'D', 'E', 'R', 'R'])";
+
   /// Setup and report assertions retain the native compiler outcome.
   #[derive(Debug, thiserror::Error)]
   enum RunError {
@@ -26,6 +31,23 @@ mod tests {
     /// The complete report failed a behavioral check.
     #[error(transparent)]
     Report(#[from] Box<PredicateFailure<trybuild::Report>>),
+  }
+
+  /// Check that a passing program's streams are available as separate typed payloads.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "stream validation asserts a passing case's captured payload independently of the outer runner's terminal silence"
+  )]
+  fn verify_pass_streams(report: trybuild::Report) -> Result<trybuild::Report, Box<PredicateFailure<trybuild::Report>>> {
+    ensure_that(
+      report,
+      "the passing program returns both streams in its typed case report",
+      |checked| {
+        matches!(outcome_of(checked, "print-both.rs"), Some(&Ok(trybuild::Outcome::Passed(ref detail)))
+          if detail.stdout.trim_end() == PASS_STDOUT && detail.stderr.trim_end() == PASS_STDERR)
+      },
+    )
+    .map_err(Box::new)
   }
 
   /// The recorded outcome of the case whose path ends with `file`, if present.
@@ -107,6 +129,7 @@ mod tests {
     cases.compile_fail("tests/ui/compile-fail-0.rs"); // no snapshot, Verify -> SnapshotMissing
     cases.compile_fail("tests/ui/run-pass-0.rs"); // compiles -> ShouldNotHaveCompiled
     cases.pass("tests/ui/run-pass-1.rs"); // compiles and runs -> Passed
+    cases.pass("tests/ui/print-both.rs");
     cases.pass("tests/ui/compile-fail-1.rs"); // fails to build -> CompileFailed
     cases.pass("tests/ui/run-fail.rs"); // runs but panics -> RunFailed
 
@@ -114,6 +137,7 @@ mod tests {
 
     verify_outcome_polarities(report)
       .and_then(verify_mismatch_diff)
+      .and_then(verify_pass_streams)
       .map(drop)
       .map_err(Into::into)
   }
@@ -125,9 +149,12 @@ mod tests {
       capture_ignored_test("tests::try_run_reports_typed_outcomes_child"),
       "typed-outcome execution succeeds without terminal output",
       |checked_outcome| {
-        checked_outcome
-          .as_ref()
-          .is_ok_and(|captured| captured.output.status.success() && captured.output.stderr.is_empty())
+        checked_outcome.as_ref().is_ok_and(|captured| {
+          let stdout = String::from_utf8_lossy(&captured.output.stdout);
+          captured.output.status.success()
+            && captured.output.stderr.is_empty()
+            && [PASS_STDOUT, PASS_STDERR].into_iter().all(|marker| !stdout.contains(marker))
+        })
       },
     )
     .map(drop)
