@@ -51,6 +51,24 @@ impl Fixture {
   }
 }
 
+/// A rendered diagnostic and every fragment required by the scenario.
+type RequiredFragments<const COUNT: usize> = (String, [&'static str; COUNT]);
+
+/// A missing fragment retains the rendered output and its expected fragments.
+type FragmentFailure<const COUNT: usize> = Box<PredicateFailure<RequiredFragments<COUNT>>>;
+
+/// Check a set of required fragments without discarding the output on failure.
+fn ensure_fragments<const COUNT: usize>(
+  rendered: String,
+  expected: [&'static str; COUNT],
+  context: &'static str,
+) -> Result<RequiredFragments<COUNT>, FragmentFailure<COUNT>> {
+  ensure_that((rendered, expected), context, |observation| {
+    observation.1.iter().all(|fragment| observation.0.contains(fragment))
+  })
+  .map_err(Box::new)
+}
+
 #[test]
 fn trim_variation_any_and_concat_cover_empty_and_nonempty_paths() -> Result<(), Box<PredicateFailure<normalize::Variations>>> {
   let fixture = Fixture::new();
@@ -77,7 +95,7 @@ fn trim_variation_any_and_concat_cover_empty_and_nonempty_paths() -> Result<(), 
 }
 
 #[test]
-fn location_rewrites_cover_source_workspace_path_deps_registry_and_out_dir() -> Result<(), Box<PredicateFailure<String>>> {
+fn location_rewrites_cover_source_workspace_path_deps_registry_and_out_dir() -> Result<(), FragmentFailure<7>> {
   let fixture = Fixture::new();
   let rendered = fixture.preferred(
     "error: paths\n--> /workspace/crate/src/lib.rs:10:20\n::: /workspace/crate/src/other.rs:30:40\n--> generated from \
@@ -87,21 +105,20 @@ fn location_rewrites_cover_source_workspace_path_deps_registry_and_out_dir() -> 
      /workspace/target/debug/build/not-an-out-dir/out/generated.rs:9:10\n",
   );
 
-  ensure_that(
+  ensure_fragments(
     rendered,
+    [
+      "--> src/lib.rs",
+      "::: src/other.rs",
+      "--> generated from $DIR/src/inline.rs",
+      "--> $HELPER/src/lib.rs",
+      "--> $CARGO/serde_json-$VERSION/src/de.rs",
+      "--> $OUT_DIR[build_helper]/generated.rs",
+      "not-an-out-dir/out/generated.rs",
+    ],
     "location rewrites cover source workspace path deps registry and out dir",
-    |checked_rendered| {
-      (checked_rendered.contains("--> src/lib.rs"))
-        && (checked_rendered.contains("::: src/other.rs"))
-        && (checked_rendered.contains("--> generated from $DIR/src/inline.rs"))
-        && (checked_rendered.contains("--> $HELPER/src/lib.rs"))
-        && (checked_rendered.contains("--> $CARGO/serde_json-$VERSION/src/de.rs"))
-        && (checked_rendered.contains("--> $OUT_DIR[build_helper]/generated.rs"))
-        && (checked_rendered.contains("not-an-out-dir/out/generated.rs"))
-    },
   )
   .map(drop)
-  .map_err(Box::new)
 }
 
 #[test]
@@ -276,24 +293,19 @@ fn list_and_note_normalizers_cover_digit_and_textual_variants() -> Result<(), Bo
 }
 
 #[test]
-fn unindent_handles_heading_notes_suggestions_and_arrow_lookahead() -> Result<(), Box<PredicateFailure<String>>> {
+fn unindent_handles_heading_notes_suggestions_and_arrow_lookahead() -> Result<(), FragmentFailure<5>> {
   let fixture = Fixture::new();
   let rendered = fixture.preferred(
     "note: standalone heading\n--> tests/ui/case.rs:1:1\n|\n1 | fn main() {\n| ^^^^^^^^^\n| + let value = 1;\n| - let value = 0;\n= note: \
      continuation\nmore detail\nwarning: nested\n::: tests/ui/case.rs:2:1\n|\n2 | helper();\n",
   );
 
-  ensure_that(
+  ensure_fragments(
     rendered,
+    [
+      "note: standalone heading", "| + let value = 1;", "| - let value = 0;", "more detail", "warning: nested",
+    ],
     "unindent handles heading notes suggestions and arrow lookahead",
-    |checked_rendered| {
-      (checked_rendered.contains("note: standalone heading"))
-        && (checked_rendered.contains("| + let value = 1;"))
-        && (checked_rendered.contains("| - let value = 0;"))
-        && (checked_rendered.contains("more detail"))
-        && (checked_rendered.contains("warning: nested"))
-    },
   )
   .map(drop)
-  .map_err(Box::new)
 }

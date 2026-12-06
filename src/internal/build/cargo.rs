@@ -494,6 +494,7 @@ mod tests {
   type FailedPreparation = (TempDir, Result<()>, Vec<ProcessRequest>);
 
   use std::collections::BTreeMap as Map;
+  use std::ffi::OsStr;
   use std::fs;
   use std::path::PathBuf;
   use std::result::Result as StdResult;
@@ -516,6 +517,7 @@ mod tests {
   use crate::internal::project::manifest::Manifest;
   use crate::internal::project::manifest::Package;
   use crate::internal::sys::env::Update;
+  use crate::internal::test_support::TestError;
   use crate::internal::test_support::TestResult;
 
   /// Completed build, its parsed artifacts, and optional direct execution.
@@ -526,6 +528,10 @@ mod tests {
   type PreparationObservation = (Project, Result<()>, Vec<ProcessRequest>, KeepGoing);
   /// Run and metadata operations with their shared project and request sequence.
   type RunMetadataObservation = (TempDir, Project, Result<ProcessOutput>, Result<Metadata>, Vec<ProcessRequest>);
+  /// The temporary manifest root and the original discovery result.
+  type ManifestDiscovery = (TempDir, error::Result<Directory>);
+  /// A real dependency build, its project state, and its native outcome.
+  type DependencyBuildObservation = (TempDir, Project, Result<()>);
 
   fn project(fixture: &TempDir, project_name: &str, selected: Selected, features: Option<Vec<String>>) -> Project {
     Project {
@@ -574,32 +580,43 @@ mod tests {
   /// Verify the shared generated-project working directory and deterministic
   /// environment without reusing the production configurator.
   fn project_process_context_matches(request: &ProcessRequest, project: &Project) -> bool {
-    request.current_dir.as_deref() == Some(project.dir.as_ref())
-      && request.environment
-        == [
-          EnvironmentChange::Set {
-            name:  "CARGO_TARGET_DIR".into(),
-            value: path!(project.target_dir / "tests" / "trybuild").into_os_string(),
-          },
-          EnvironmentChange::Remove {
-            name: "RUSTFLAGS".into()
-          },
-          EnvironmentChange::Set {
-            name:  "CARGO_INCREMENTAL".into(),
-            value: "0".into(),
-          },
-        ]
+    let &[
+      EnvironmentChange::Set {
+        name: ref target_name,
+        value: ref target_dir,
+      },
+      EnvironmentChange::Remove {
+        name: ref removed_name,
+      },
+      EnvironmentChange::Set {
+        name: ref incremental_name,
+        value: ref incremental,
+      },
+    ] = request.environment.as_slice()
+    else {
+      return false;
+    };
+    let expected_dir = project.target_dir.join("tests").join("trybuild");
+    (
+      request.current_dir.as_deref(),
+      target_name.as_os_str(),
+      target_dir.as_os_str(),
+      removed_name.as_os_str(),
+      incremental_name.as_os_str(),
+      incremental.as_os_str(),
+    ) == (
+      Some(project.dir.as_ref()),
+      OsStr::new("CARGO_TARGET_DIR"),
+      expected_dir.as_os_str(),
+      OsStr::new("RUSTFLAGS"),
+      OsStr::new("CARGO_INCREMENTAL"),
+      OsStr::new("0"),
+    )
   }
 
-  fn write_project(project: &Project, main_rs: &str) -> StdResult<(), TestFailure> {
-    fs::create_dir_all(project.dir.as_ref()).map_err(|source| TestFailure::Io {
-      context: "project dir can be created",
-      source,
-    })?;
-    fs::create_dir_all(project.workspace.as_ref()).map_err(|source| TestFailure::Io {
-      context: "workspace dir can be created",
-      source,
-    })?;
+  fn write_project(project: &Project, main_rs: &str) -> io::Result<()> {
+    fs::create_dir_all(project.dir.as_ref())?;
+    fs::create_dir_all(project.workspace.as_ref())?;
     fs::write(
       project.dir.join("Cargo.toml"),
       format!(
@@ -617,53 +634,51 @@ path = "main.rs"
 "#,
         project.name
       ),
-    )
-    .map_err(|source| TestFailure::Io {
-      context: "project manifest can be written",
-      source,
-    })?;
-    fs::write(project.dir.join("main.rs"), main_rs).map_err(|source| TestFailure::Io {
-      context: "project main can be written",
-      source,
-    })
+    )?;
+    fs::write(project.dir.join("main.rs"), main_rs)
   }
 
   /// Create a dependency-preparation project with both directory roots and a
   /// workspace lockfile, leaving each test to specialize the destination state.
-  fn dependency_project_with_workspace_lockfile(fixture: &TempDir, contents: &str) -> StdResult<Project, TestFailure> {
+  fn dependency_project_with_workspace_lockfile(fixture: &TempDir, contents: &str) -> io::Result<Project> {
     let project = project(fixture, "demo-tests", Selected::CompileFailOnly, None);
-    fs::create_dir_all(project.workspace.as_ref()).map_err(|source| TestFailure::Io {
-      context: "the workspace fixture directory must exist",
-      source,
-    })?;
-    fs::create_dir_all(project.dir.as_ref()).map_err(|source| TestFailure::Io {
-      context: "the generated project fixture directory must exist",
-      source,
-    })?;
-    fs::write(project.workspace.join("Cargo.lock"), contents).map_err(|source| TestFailure::Io {
-      context: "the workspace lockfile fixture must exist",
-      source,
-    })?;
+    fs::create_dir_all(project.workspace.as_ref())?;
+    fs::create_dir_all(project.dir.as_ref())?;
+    fs::write(project.workspace.join("Cargo.lock"), contents)?;
     Ok(project)
   }
 
+  /// Verify the location selected by manifest discovery while retaining the result.
+  fn ensure_manifest_root(
+    fixture: TempDir,
+    found: error::Result<Directory>,
+    context: &'static str,
+  ) -> StdResult<ManifestDiscovery, TestError<ManifestDiscovery>> {
+    ensure_that((fixture, found), context, |observation| {
+      observation
+        .1
+        .as_ref()
+        .is_ok_and(|directory| directory.as_ref() == observation.0.path())
+    })
+    .map_err(Into::into)
+  }
+
+  /// Observe a real dependency build and apply its scenario-specific expectation.
+  fn ensure_dependency_build(
+    fixture: TempDir,
+    mut project: Project,
+    context: &'static str,
+    expected: impl FnOnce(&DependencyBuildObservation) -> bool,
+  ) -> StdResult<DependencyBuildObservation, TestError<DependencyBuildObservation>> {
+    let outcome = build_dependencies(&mut project);
+    ensure_that((fixture, project, outcome), context, expected).map_err(Into::into)
+  }
+
   #[test]
-  fn manifest_dir_from_uses_the_env_value_when_present() -> TestResult<(TempDir, error::Result<Directory>)> {
+  fn manifest_dir_from_uses_the_env_value_when_present() -> TestResult<ManifestDiscovery> {
     let fixture = TempDir::new("manifest-env")?;
     let found = manifest_dir_from(Some(fixture.path().to_path_buf().into_os_string()));
-    ensure_that(
-      (fixture, found),
-      "manifest dir from uses the env value when present",
-      |observation| {
-        let checked_fixture = &observation.0;
-        let checked_found = &observation.1;
-        checked_found
-          .as_ref()
-          .is_ok_and(|resolved_found| resolved_found.as_ref() == checked_fixture.path())
-      },
-    )
-    .map(drop)
-    .map_err(Into::into)
+    ensure_manifest_root(fixture, found, "manifest dir from uses the env value when present").map(drop)
   }
 
   #[test]
@@ -678,32 +693,14 @@ path = "main.rs"
   }
 
   #[test]
-  fn find_manifest_dir_walks_up_to_the_nearest_manifest() -> TestResult<(TempDir, error::Result<Directory>)> {
+  fn find_manifest_dir_walks_up_to_the_nearest_manifest() -> TestResult<ManifestDiscovery> {
     let fixture = TempDir::new("manifest-walk")?;
     let nested = fixture.child("nested/deeper");
-    fs::create_dir_all(&nested).map_err(|source| TestFailure::Io {
-      context: "nested fixture directory can be created",
-      source,
-    })?;
-    fs::write(fixture.child("Cargo.toml"), "[package]\nname = \"fixture\"\n").map_err(|source| TestFailure::Io {
-      context: "fixture manifest can be written",
-      source,
-    })?;
+    fs::create_dir_all(&nested)?;
+    fs::write(fixture.child("Cargo.toml"), "[package]\nname = \"fixture\"\n")?;
 
     let found = find_manifest_dir(Directory::new(&nested));
-    ensure_that(
-      (fixture, found),
-      "find manifest dir walks up to the nearest manifest",
-      |observation| {
-        let checked_fixture = &observation.0;
-        let checked_found = &observation.1;
-        checked_found
-          .as_ref()
-          .is_ok_and(|resolved_found| resolved_found.as_ref() == checked_fixture.path())
-      },
-    )
-    .map(drop)
-    .map_err(Into::into)
+    ensure_manifest_root(fixture, found, "find manifest dir walks up to the nearest manifest").map(drop)
   }
 
   #[test]
@@ -721,14 +718,14 @@ path = "main.rs"
   }
 
   #[test]
-  fn build_dependencies_generates_lockfile_and_records_keep_going() -> TestResult<(TempDir, Project, Result<()>)> {
+  fn build_dependencies_generates_lockfile_and_records_keep_going() -> TestResult<DependencyBuildObservation> {
     let fixture = TempDir::new("build-dependencies")?;
-    let mut project = project(&fixture, "demo-tests", Selected::CompileFailOnly, Some(vec!["extra".to_owned()]));
+    let project = project(&fixture, "demo-tests", Selected::CompileFailOnly, Some(vec!["extra".to_owned()]));
     write_project(&project, "fn main() {}\n")?;
 
-    let outcome = build_dependencies(&mut project);
-    ensure_that(
-      (fixture, project, outcome),
+    ensure_dependency_build(
+      fixture,
+      project,
       "build dependencies generates lockfile and records keep going",
       |observation| {
         let checked_project = &observation.1;
@@ -737,43 +734,37 @@ path = "main.rs"
       },
     )
     .map(drop)
-    .map_err(Into::into)
   }
 
   #[test]
-  fn build_dependencies_reports_dependency_build_errors() -> TestResult<(TempDir, Project, Result<()>)> {
+  fn build_dependencies_reports_dependency_build_errors() -> TestResult<DependencyBuildObservation> {
     let fixture = TempDir::new("build-dependencies-error")?;
-    let mut project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
+    let project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
     write_project(&project, "compile_error!(\"dependency build failed\");\n")?;
 
-    let outcome = build_dependencies(&mut project);
-    ensure_that(
-      (fixture, project, outcome),
-      "build dependencies reports dependency build errors",
+    ensure_dependency_build(
+      fixture,
+      project,
+      "a failed dependency build retains the compiler error",
       |observation| {
-        let checked_outcome = &observation.2;
-        checked_outcome.is_err()
+        matches!(observation.2, Err(BuildError::DependencyBuild(ref failure)) if failure.output.contains("dependency build failed"))
       },
     )
     .map(drop)
-    .map_err(Into::into)
   }
 
   #[test]
-  fn build_dependencies_ignores_non_missing_workspace_lockfile_errors() -> TestResult<(TempDir, Project, Result<()>)> {
+  fn build_dependencies_ignores_non_missing_workspace_lockfile_errors() -> TestResult<DependencyBuildObservation> {
     let fixture = TempDir::new("build-dependencies-lock-error")?;
     let mut project = project(&fixture, "demo-tests", Selected::CompileFailOnly, None);
     write_project(&project, "fn main() {}\n")?;
     let workspace_file = fixture.child("workspace-file");
-    fs::write(&workspace_file, "").map_err(|source| TestFailure::Io {
-      context: "workspace-file fixture can be written",
-      source,
-    })?;
+    fs::write(&workspace_file, "")?;
     project.workspace = Directory::new(workspace_file);
 
-    let outcome = build_dependencies(&mut project);
-    ensure_that(
-      (fixture, project, outcome),
+    ensure_dependency_build(
+      fixture,
+      project,
       "build dependencies ignores non missing workspace lockfile errors",
       |observation| {
         let checked_outcome = &observation.2;
@@ -781,7 +772,6 @@ path = "main.rs"
       },
     )
     .map(drop)
-    .map_err(Into::into)
   }
 
   #[test]

@@ -1,4 +1,4 @@
-set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
+set shell := ["bash", "--norc", "-eu", "-o", "pipefail", "-c"]
 # Local Windows developers get PowerShell (always present) instead of just's
 # default `sh`; installed `template` workflows remain plain invocations
 # under both shells.

@@ -220,11 +220,11 @@ fn record_executable(
 mod tests {
   use std::collections::BTreeMap as Map;
   use std::fs;
+  use std::io;
   use std::path::Path;
   use std::path::PathBuf;
 
   use strict_test_support::TempDir;
-  use strict_test_support::TestFailure;
   use strict_test_support::ensure_that;
 
   use super::*;
@@ -295,19 +295,20 @@ mod tests {
     format!(r#"{{"reason":"compiler-artifact","target":{{"name":{target_json},"src_path":{source_json}}},"executable":{executable_json}}}"#)
   }
 
+  /// Write a case under the fixture's source root and return its path for Cargo messages.
+  fn write_case(fixture: &TempDir, name: &str) -> io::Result<PathBuf> {
+    let source_dir = fixture.child("source");
+    fs::create_dir_all(&source_dir)?;
+    let source = source_dir.join(name);
+    fs::write(&source, "fn main() {}\n")?;
+    Ok(source)
+  }
+
   #[test]
   fn parse_cargo_json_records_matching_diagnostics_and_executables() -> TestResult<(TempDir, ParsedOutputs, PathBuf, PathBuf)> {
     let fixture = TempDir::new("cargo-json-records")?;
     let project = project(&fixture);
-    let source = fixture.child("source/case.rs");
-    fs::create_dir_all(source.parent().unwrap_or_else(|| Path::new("."))).map_err(|cause| TestFailure::Io {
-      context: "source dir can be created",
-      source:  cause,
-    })?;
-    fs::write(&source, "fn main() {}\n").map_err(|cause| TestFailure::Io {
-      context: "source file can be written",
-      source:  cause,
-    })?;
+    let source = write_case(&fixture, "case.rs")?;
     let executable = fixture.child("target/debug/trybuild000");
     let name = Name("trybuild000".to_owned());
     let case = Test {
@@ -348,20 +349,8 @@ mod tests {
   fn parse_cargo_json_discards_unrelated_messages_and_artifacts() -> TestResult<(TempDir, ParsedOutputs)> {
     let fixture = TempDir::new("cargo-json-discards")?;
     let project = project(&fixture);
-    let source = fixture.child("source/case.rs");
-    let other = fixture.child("source/other.rs");
-    fs::create_dir_all(source.parent().unwrap_or_else(|| Path::new("."))).map_err(|cause| TestFailure::Io {
-      context: "source dir can be created",
-      source:  cause,
-    })?;
-    fs::write(&source, "fn main() {}\n").map_err(|cause| TestFailure::Io {
-      context: "source file can be written",
-      source:  cause,
-    })?;
-    fs::write(&other, "fn main() {}\n").map_err(|cause| TestFailure::Io {
-      context: "other source file can be written",
-      source:  cause,
-    })?;
+    let source = write_case(&fixture, "case.rs")?;
+    let other = write_case(&fixture, "other.rs")?;
     let name = Name("trybuild000".to_owned());
     let case = Test {
       path:     PathBuf::from("case.rs"),

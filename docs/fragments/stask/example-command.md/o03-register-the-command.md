@@ -8,21 +8,34 @@ Replace the empty body of `stask/src/extensions.rs` with a typed repository-owne
 use bpaf::Parser as _;
 use bpaf::construct;
 use bpaf::long;
-use template_core::cli::command::CommandSet;
 use template_core::cli::output::plain;
+use template_stask::ExtensionCommandRegistrationError;
+use template_stask::ExtensionCommandSet;
+use template_stask::RegistryError;
 
 /// Arguments accepted by the release-note extension.
 #[derive(Clone, Debug)]
-struct ReleaseNotes {
+pub struct ReleaseNotes {
   /// Base Git reference to compare against.
   since: String,
 }
 
 /// Every repository-specific extension command.
 #[derive(Clone, Debug)]
-enum ProjectCommand {
+pub enum ProjectCommand {
   /// Generate release notes from Git history.
   ReleaseNotes(ReleaseNotes),
+}
+
+/// Native errors raised while constructing this repository's extension registry.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistrationError {
+  /// The parser could not be registered with the supplied metadata.
+  #[error(transparent)]
+  Parser(#[from] Box<ExtensionCommandRegistrationError<ReleaseNotes, ProjectCommand>>),
+  /// The registry rejected the command or could not construct its router.
+  #[error(transparent)]
+  Registry(#[from] Box<RegistryError<ProjectCommand>>),
 }
 
 /// Build the repository extension registry.
@@ -30,7 +43,7 @@ enum ProjectCommand {
 /// # Errors
 ///
 /// Returns a typed metadata or duplicate-name error before runner construction.
-pub fn commands() -> template_stask::Result<CommandSet> {
+pub fn commands() -> Result<ExtensionCommandSet, RegistrationError> {
   let since = long("since")
     .help("Base Git reference to compare against")
     .argument::<String>("REF")
@@ -44,7 +57,8 @@ pub fn commands() -> template_stask::Result<CommandSet> {
     "Generate release notes from Git history",
     options,
     ProjectCommand::ReleaseNotes,
-  )?;
+  )
+  .map_err(Box::new)?;
 
   template_stask::registry(
     "repository extensions",
@@ -58,6 +72,7 @@ pub fn commands() -> template_stask::Result<CommandSet> {
       ))),
     },
   )
+  .map_err(RegistrationError::from)
 }
 ```
 

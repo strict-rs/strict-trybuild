@@ -1,4 +1,4 @@
-schema-version = "0.3.2"
+schema-version = "0.4.0"
 
 [template]
 id = "rust-template"
@@ -11,13 +11,13 @@ branch = "main"
 [ecosystems.cargo.layout]
 kind = "flat"
 
-[deviations.justfile]
-
-[[deviations.justfile.recipes]]
-file = "justfile"
-name = "x"
-reason = "strict-trybuild retains a repository-specific extension seam while standard workflows use the installed template binary"
+# strict-trybuild retains a repository-specific extension seam while standard workflows use the installed template binary
+[[interaction.rules]]
+selector = { surface = "recipe", file = "justfile", name = "x" }
+behavior = "preserve-native"
 
 [repository]
 stage = "strict"
 dependency-resolution = "registry"
+
+[interaction]

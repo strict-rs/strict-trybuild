@@ -5,8 +5,10 @@
 
 #[cfg(test)]
 mod tests {
+  /// Native terminal runner outcome.
+  type RunOutcome = Result<(), trybuild::TryBuildError>;
   /// Complete terminal runner outcome on assertion failure.
-  type RunFailure = Box<PredicateFailure<Result<(), trybuild::TryBuildError>>>;
+  type RunFailure = Box<PredicateFailure<RunOutcome>>;
   use strict_standard::EnvironmentChange;
   use strict_test_support::CapturedBinary;
   use strict_test_support::PredicateFailure;
@@ -27,6 +29,15 @@ mod tests {
     /// Captured report behavior did not match the contract.
     #[error(transparent)]
     Reports(#[from] Box<PredicateFailure<ReportObservations>>),
+  }
+
+  /// Render the registered cases and retain the runner's full typed result.
+  fn ensure_run_outcome(
+    cases: &trybuild::TestCases,
+    context: &'static str,
+    expected: impl FnOnce(&RunOutcome) -> bool,
+  ) -> Result<RunOutcome, RunFailure> {
+    ensure_that(cases.run(), context, expected).map_err(Box::new)
   }
 
   #[test]
@@ -73,19 +84,18 @@ mod tests {
   #[test]
   #[ignore = "driven by run_reports_env_empty_and_metadata_setup_failures via capture_ignored_test_with"]
   fn invalid_trybuild_value_child() -> Result<(), RunFailure> {
-    let cases = trybuild::TestCases::new();
-    ensure_that(cases.run(), "invalid trybuild value child", Result::is_err)
-      .map(drop)
-      .map_err(Box::new)
+    ensure_run_outcome(
+      &trybuild::TestCases::new(),
+      "an invalid mode retains its native environment error",
+      |observed| matches!(*observed, Err(trybuild::TryBuildError::Sys(trybuild::SysError::UpdateVar(ref value))) if value == "later"),
+    )
+    .map(drop)
   }
 
   #[test]
   #[ignore = "driven by run_reports_env_empty_and_metadata_setup_failures via capture_ignored_test_with"]
   fn no_cases_child() -> Result<(), RunFailure> {
-    let cases = trybuild::TestCases::new();
-    ensure_that(cases.run(), "no cases child", Result::is_ok)
-      .map(drop)
-      .map_err(Box::new)
+    ensure_run_outcome(&trybuild::TestCases::new(), "an empty suite returns success", Result::is_ok).map(drop)
   }
 
   #[test]
@@ -93,8 +103,9 @@ mod tests {
   fn metadata_failure_child() -> Result<(), RunFailure> {
     let mut cases = trybuild::TestCases::new();
     cases.pass("tests/ui/metadata-placeholder.rs");
-    ensure_that(cases.run(), "metadata failure child", Result::is_err)
-      .map(drop)
-      .map_err(Box::new)
+    ensure_run_outcome(&cases, "failed metadata retains the typed metadata error", |observed| {
+      matches!(*observed, Err(trybuild::TryBuildError::Build(trybuild::BuildError::Metadata(_))))
+    })
+    .map(drop)
   }
 }

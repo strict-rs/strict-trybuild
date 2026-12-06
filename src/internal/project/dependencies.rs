@@ -446,7 +446,10 @@ mod tests {
   type BooleanObservations = (Map<String, Dependency>, Map<String, Dependency>, [Result<String, TomlSerError>; 2]);
   /// Native dependency parsing result.
   type DependencyParse = Result<Map<String, Dependency>, TomlDeError>;
+  /// Manifest decoding observations for the missing and malformed inputs.
+  type RejectedManifests = ([TempDir; 2], [PathBuf; 2], [ProjectResult<Manifest>; 2]);
   use std::fs;
+  use std::io::ErrorKind;
 
   use serde::de::DeserializeOwned;
   use strict_test_support::PredicateFailure;
@@ -530,11 +533,28 @@ rev = "abc123"
     ensure_round_trip(input, input)
   }
 
-  fn git_source_matches(git: &GitSource, branch: Option<&str>, rev: Option<&str>) -> bool {
+  fn git_source_matches(git: &GitSource, selectors: &[Option<&str>; 3]) -> bool {
     git.repository.as_deref() == Some("https://example.com/repo.git")
-      && git.branch.as_deref() == branch
-      && git.tag.is_none()
-      && git.rev.as_deref() == rev
+      && &[git.branch.as_deref(), git.tag.as_deref(), git.rev.as_deref()] == selectors
+  }
+
+  /// Preserve the selected repository and ref when a manifest entry is parsed and serialized.
+  fn ensure_git_round_trip<T>(
+    input: &str,
+    git: impl Fn(&T) -> &GitSource,
+    selectors: &[Option<&str>; 3],
+  ) -> Result<RoundTrip<T>, RoundTripFailure<T>>
+  where
+    T: Serialize + DeserializeOwned,
+  {
+    let observed = ensure_unchanged::<T>(input)?;
+    ensure_that(observed, "git entries retain their source through a round trip", |checked| {
+      checked
+        .parsed
+        .as_ref()
+        .is_ok_and(|parsed| parsed.get("dep").is_some_and(|entry| git_source_matches(git(entry), selectors)))
+    })
+    .map_err(Box::new)
   }
 
   fn has_no_git_source(git: &GitSource) -> bool {
@@ -646,12 +666,40 @@ trybuild = { path = "replacement-self" }
   }
 
   #[test]
-  fn package_edition_accepts_strings_and_rejects_invalid_inheritance() -> TestResult<[Result<Package, TomlDeError>; 4]> {
+  fn rejected_manifest_preserves_its_path_and_native_failure() -> TestResult<RejectedManifests> {
+    let missing = TempDir::new("manifest-missing-file")?;
+    let missing_dir = Directory::new(missing.path());
+    let (malformed, malformed_dir) = manifest_fixture("manifest-malformed", "[package\nname = 'broken'")?;
+    let paths = [missing_dir.join("Cargo.toml"), malformed_dir.join("Cargo.toml")];
+    let results = [get_manifest(&missing_dir), get_manifest(&malformed_dir)];
+
+    ensure_that(
+      ([missing, malformed], paths, results),
+      "manifest reads retain the requested paths and distinguish missing files from invalid TOML",
+      |observation| match observation.2 {
+        [
+          Err(ProjectError::GetManifest(ref missing_path, ref missing_error)),
+          Err(ProjectError::GetManifest(ref malformed_path, ref malformed_error)),
+        ] => {
+          [missing_path, malformed_path].into_iter().eq(&observation.1)
+            && matches!(**missing_error, error::TryBuildError::Sys(SysError::Io(ref source)) if source.kind() == ErrorKind::NotFound)
+            && matches!(**malformed_error, error::TryBuildError::Project(ProjectError::TomlDe(_)))
+        }
+        _ => false,
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
+  }
+
+  #[test]
+  fn package_edition_accepts_strings_and_rejects_invalid_inheritance() -> TestResult<[Result<Package, TomlDeError>; 5]> {
     let outcomes = [
       toml::from_str::<Package>("name = 'demo'\nedition = '2024'"),
       toml::from_str::<Package>("name = 'demo'\nedition = { workspace = true }"),
       toml::from_str::<Package>("name = 'demo'\nedition = { workspace = false }"),
       toml::from_str::<Package>("name = 'demo'\nedition = { workspace = 'yes' }"),
+      toml::from_str::<Package>("name = 'demo'\nedition = 2024"),
     ];
     ensure_that(
       outcomes,
@@ -667,7 +715,8 @@ trybuild = { path = "replacement-self" }
             ..
           }),
           Err(_),
-          Err(_)
+          Err(_),
+          Err(_),
         ])
       },
     )
@@ -688,13 +737,28 @@ trybuild = { path = "replacement-self" }
 
   #[test]
   fn git_table_dependency_round_trips() -> Result<(), RoundTripFailure<Dependency>> {
-    let observed = ensure_unchanged::<Dependency>(GIT_BRANCH_DEP)?;
+    ensure_git_round_trip(GIT_BRANCH_DEP, |dependency: &Dependency| &dependency.git, &[
+      Some("main"),
+      None,
+      None,
+    ])
+    .map(drop)
+  }
 
-    ensure_that(observed, "git table dependency round trips", |checked_observed| {
-      checked_observed.parsed.as_ref().is_ok_and(|parsed| {
-        parsed
-          .get("dep")
-          .is_some_and(|dep| git_source_matches(&dep.git, Some("main"), None))
+  #[test]
+  fn dependency_tables_round_trip_git_tags_and_revisions() -> Result<(), RoundTripFailure<Dependency>> {
+    let observed = ensure_unchanged::<Dependency>(
+      "[revision]\ngit = \"https://example.com/repo.git\"\nrev = \"abc123\"\n\n[tagged]\ngit = \"https://example.com/repo.git\"\ntag = \
+       \"v1\"\n",
+    )?;
+    ensure_that(observed, "dependency tables preserve both git ref forms", |checked| {
+      checked.parsed.as_ref().is_ok_and(|entries| {
+        entries
+          .get("revision")
+          .is_some_and(|entry| git_source_matches(&entry.git, &[None, None, Some("abc123")]))
+          && entries
+            .get("tagged")
+            .is_some_and(|entry| git_source_matches(&entry.git, &[None, Some("v1"), None]))
       })
     })
     .map(drop)
@@ -731,7 +795,7 @@ default-features = true
       checked_observed.parsed.as_ref().is_ok_and(|parsed| {
         parsed
           .get("dep")
-          .is_some_and(|dep| git_source_matches(&dep.git, None, None) && dep.rest.contains_key("package"))
+          .is_some_and(|dep| git_source_matches(&dep.git, &[None; 3]) && dep.rest.contains_key("package"))
       })
     })
     .map(drop)
@@ -793,16 +857,6 @@ let checked_rendered = &observation.2;
 
   #[test]
   fn patch_entry_round_trips() -> Result<(), RoundTripFailure<Patch>> {
-    let observed = ensure_unchanged::<Patch>(GIT_REV_PATCH)?;
-
-    ensure_that(observed, "patch entry round trips", |checked_observed| {
-      checked_observed.parsed.as_ref().is_ok_and(|parsed| {
-        parsed
-          .get("dep")
-          .is_some_and(|dep| git_source_matches(&dep.git, None, Some("abc123")))
-      })
-    })
-    .map(drop)
-    .map_err(Box::new)
+    ensure_git_round_trip(GIT_REV_PATCH, |patch: &Patch| &patch.git, &[None, None, Some("abc123")]).map(drop)
   }
 }

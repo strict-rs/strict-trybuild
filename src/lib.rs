@@ -243,6 +243,7 @@ pub use crate::internal::CaseReport;
 pub use crate::internal::CompileFailure;
 pub use crate::internal::DiagnosticsError;
 pub use crate::internal::Expected;
+pub use crate::internal::LockClockError;
 pub use crate::internal::MetadataFailure;
 pub use crate::internal::MismatchDetail;
 pub use crate::internal::Outcome;

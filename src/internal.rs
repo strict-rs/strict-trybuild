@@ -44,3 +44,4 @@ pub use self::runner::RunOutput;
 pub use self::runner::RunnerError;
 pub use self::sys::SysError;
 pub use self::sys::env::Update;
+pub use self::sys::flock::LockClockError;

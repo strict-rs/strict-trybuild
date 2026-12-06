@@ -8,25 +8,20 @@ use std::process::ExitCode;
 pub mod extensions;
 
 /// Run the guarded repository-specific extension surface.
-#[must_use]
 pub fn run() -> ExitCode {
   template_stask::run_with_extensions(extensions::commands())
 }
 
 #[cfg(test)]
 mod tests {
-  use std::ops::ControlFlow;
-
   use strict_test_support::PredicateFailure;
   use strict_test_support::ensure_that;
-  use template_core::cli::command::CommandSet;
   use template_core::cli::command::CommandSurface;
-  use template_core::cli::parse::ParseReport;
 
   use super::extensions;
 
   /// Complete native extension registration result retained by assertions.
-  type Registration = template_stask::Result<CommandSet<ControlFlow<ParseReport>>>;
+  type Registration = template_stask::RegistryResult<()>;
 
   #[test]
   fn extension_registry_exposes_only_the_local_x_router() -> Result<(), PredicateFailure<Registration>> {
