@@ -1,5 +1,5 @@
 [workspace]
-members = ["./", "stask"]
+members = ["./", "stask", "trybuild-build-directives"]
 exclude = ["./fuzz"]
 resolver = "3"
 
@@ -33,10 +33,6 @@ license.workspace = true
 repository.workspace = true
 rust-version = { workspace = true }
 
-[[test]]
-name = "build_script"
-path = "build.rs"
-
 [features]
 # Experimental: highlight the diff between the expected and actual compiler
 # output. Currently unix-only. If you test this out, please provide any feedback
@@ -57,6 +53,9 @@ thiserror.workspace = true
 toml.workspace = true
 strict-standard.workspace = true
 
+[build-dependencies]
+trybuild-build-directives.workspace = true
+
 [dev-dependencies]
 automod.workspace = true
 strict-test-support = { workspace = true, features = ["snapbox"] }
@@ -64,33 +63,35 @@ strict-test-support = { workspace = true, features = ["snapbox"] }
 # ─── Shared dependencies (populate here; members refer via `.workspace = true`) ─
 [workspace.dependencies]
 # Dependencies
-chrono = { version = "0.5", default-features = false, features = ["now"] }
+chrono = { version = "0.5.0", default-features = false, features = ["now"], git = "https://github.com/strict-rs/strict-chrono.git", branch = "strict" }
 dissimilar = "1.0"
 glob = "0.3"
-serde_derive = "1.0.229"
+serde_derive = "1.0.230"
 target-tuple = "1"
 termcolor = "1.4.1"
+
+# Build dependencies
+trybuild-build-directives = { version = "1", path = "trybuild-build-directives" }
 
 # Dev dependencies
 automod = "1.0.17"
 
 # Shared strict-ecosystem dependencies used by the local automation and tests.
-template-core = { version = "0.4.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-template-stask = { version = "0.4.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-strict-test-support = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main"}
+template-core = { version = "0.5.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
+template-stask = { version = "0.5.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
+strict-test-support = { version = "0.1.1", git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main"}
 strict-standard = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-standard-rs.git", branch = "main"}
 
 # Product dependencies shared with the root package.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = { version = "2.0.21"}
+thiserror = { version = "2.1.0", branch = "strict", git = "https://github.com/strict-rs/strict-thiserror.git"}
 toml = "1.2"
 parking_lot = { version = "0.13" }
 
 [patch.crates-io]
 trybuild = { path = ".", version = "1" }
 thiserror = {  version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
-chrono = { version = "0.5.0", git = "https://github.com/strict-rs/strict-chrono.git", branch = "strict" }
 thiserror-impl = { version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
 proc-macro2 = { version = "1.0.107", git = "https://github.com/strict-rs/strict-proc-macro.git", branch = "master" }
 

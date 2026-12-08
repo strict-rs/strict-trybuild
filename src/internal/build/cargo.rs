@@ -875,9 +875,7 @@ path = "main.rs"
       source,
     })?;
     let recorder = RecordingEffects::default();
-    for status in [1, 0, 0, 0] {
-      recorder.queue_process_result(Ok(process_output(status, Vec::new(), Vec::new())?));
-    }
+    recorder.queue_process_script([1, 0, 0, 0].map(|code| (code, "")))?;
     let cargo = recording_cargo(&recorder, false);
 
     let outcome = build_dependencies_with(&cargo, &mut project, DependencyOutput::Capture);
@@ -997,7 +995,7 @@ path = "main.rs"
     let fixture = TempDir::new("single-build-request")?;
     let project = project(&fixture, "demo-tests", Selected::CompileFailOnly, Some(vec!["extra".to_owned()]));
     let recorder = RecordingEffects::default();
-    recorder.queue_process_result(Ok(process_output(0, b"json".to_vec(), Vec::new())?));
+    recorder.queue_process_script([(0, "json")])?;
     let cargo = recording_cargo(&recorder, true);
 
     let output = build_test_with(&cargo, &project, &Name("case-name".to_owned()));
@@ -1111,9 +1109,7 @@ path = "main.rs"
       project.features = Some(vec!["extra".to_owned()]);
       let recorder = RecordingEffects::default();
       recorder.queue_process_result(Ok(process_output(1, Vec::new(), thread_diagnostic.as_bytes().to_vec())?));
-      for status in [0, keep_going_status, 0, 0, 0, 0] {
-        recorder.queue_process_result(Ok(process_output(status, Vec::new(), Vec::new())?));
-      }
+      recorder.queue_process_script([0, keep_going_status, 0, 0, 0, 0].map(|code| (code, "")))?;
       let mut cargo = recording_cargo(&recorder, true);
       cargo.color = true;
       let preparation = build_dependencies_with(&cargo, &mut project, stderr);
@@ -1238,13 +1234,12 @@ path = "main.rs"
     let fixture = TempDir::new("run-metadata-requests")?;
     let project = project(&fixture, "demo-tests", Selected::PassOnly, None);
     let recorder = RecordingEffects::default();
-    recorder.queue_process_result(Ok(process_output(7, b"run".to_vec(), Vec::new())?));
     let metadata_json = format!(
       r#"{{"target_directory":"{}","workspace_root":"{}","packages":[]}}"#,
       fixture.child("target").display(),
       fixture.path().display(),
     );
-    recorder.queue_process_result(Ok(process_output(0, metadata_json.into_bytes(), Vec::new())?));
+    recorder.queue_process_script([(7, "run".to_owned()), (0, metadata_json)])?;
     let cargo = recording_cargo(&recorder, false);
 
     let run_output = run_test_with(&cargo, &project, &Name("demo-tests".to_owned()), None);

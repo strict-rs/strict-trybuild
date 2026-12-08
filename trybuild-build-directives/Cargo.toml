@@ -1,0 +1,17 @@
+[package]
+name         = "trybuild-build-directives"
+version      .workspace = true
+edition      .workspace = true
+license      .workspace = true
+authors      .workspace = true
+repository   .workspace = true
+publish      .workspace = true
+readme       .workspace = true
+description  = "Cargo directives emitted by trybuild's build script."
+rust-version = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+strict-test-support.workspace = true
