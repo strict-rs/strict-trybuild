@@ -497,7 +497,7 @@ checksum = "ed4a172e483585ebbc7c7f7d1705ca7e3f94f606ed78caa14805673189fd5455"
 
 [[package]]
 name = "stask"
-version = "1.0.126"
+version = "1.0.127"
 dependencies = [
  "strict-standard",
  "strict-test-support",
@@ -765,7 +765,7 @@ checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 
 [[package]]
 name = "trybuild"
-version = "1.0.126"
+version = "1.0.127"
 dependencies = [
  "automod",
  "chrono",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "trybuild-build-directives"
-version = "1.0.126"
+version = "1.0.127"
 dependencies = [
  "strict-test-support",
 ]

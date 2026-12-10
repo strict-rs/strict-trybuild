@@ -115,6 +115,17 @@ mod tests {
     fs::write(ui.join("pass.rs"), input)
   }
 
+  /// Write a compile-fail case and a snapshot that its diagnostic cannot match.
+  fn write_stale_case(root: &Path, name: &str, input: &str) -> Result<(), TestFailure> {
+    let case = root.join("tests").join("ui").join(name);
+    fs::write(case.with_extension("rs"), input)
+      .and_then(|()| fs::write(case.with_extension("stderr"), "error: stale snapshot\n"))
+      .map_err(|source| TestFailure::Io {
+        context: "compile-fail case and its stale snapshot can be written",
+        source,
+      })
+  }
+
   /// Writes a minimal library crate used as an external path dependency.
   fn write_path_dependency(root: &Path, package: &str, lib_rs: &str) -> Result<(), TestFailure> {
     write_library(
@@ -196,18 +207,7 @@ mod tests {
       context: "foreign nested-dependency manifest can be written",
       source,
     })?;
-    fs::write(
-      path_crate.join("tests").join("ui").join("nested.rs"),
-      "fn main() { nested_dev::need_u8(\"wrong\"); }\n",
-    )
-    .map_err(|source| TestFailure::Io {
-      context: "nested dependency compile-fail fixture can be written",
-      source,
-    })?;
-    fs::write(path_crate.join("tests").join("ui").join("nested.stderr"), "error: stale snapshot\n").map_err(|source| TestFailure::Io {
-      context: "stale nested dependency snapshot can be written",
-      source,
-    })?;
+    write_stale_case(&path_crate, "nested", "fn main() { nested_dev::need_u8(\"wrong\"); }\n")?;
     let path_target = path_fixture.child("target-root");
     let path_dependency_child = capture_ignored_test_with("tests::nested_dev_path_dependency_child", |request| {
       configure_foreign_child(request, &path_crate, &path_target);
@@ -447,6 +447,23 @@ weak = ["opt?/extra"]
     )
   }
 
+  /// Require the child to succeed without writing to stderr.
+  fn ensure_silent_success(
+    fixture: TempDir,
+    child: Result<CapturedBinary, TestFailure>,
+    context: &'static str,
+  ) -> Result<(), ForeignError> {
+    ensure_that((fixture, child), context, |checked| {
+      checked
+        .1
+        .as_ref()
+        .is_ok_and(|capture| capture.output.status.success() && capture.output.stderr.is_empty())
+    })
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(Into::into)
+  }
+
   #[test]
   fn try_run_applies_its_compiler_configuration_with_encoded_host_flags() -> Result<(), ForeignError> {
     let fixture = TempDir::new("foreign-encoded-flags")?;
@@ -469,19 +486,40 @@ fn main() {}
         value: "--cfg\u{1f}strict_trybuild_host_only".into(),
       });
     });
-    ensure_that(
-      (fixture, child),
+    ensure_silent_success(
+      fixture,
+      child,
       "the generated compiler uses trybuild's configuration under encoded host flags",
-      |checked| {
-        checked
-          .1
-          .as_ref()
-          .is_ok_and(|capture| capture.output.status.success() && capture.output.stderr.is_empty())
-      },
     )
-    .map(drop)
-    .map_err(Box::new)
-    .map_err(Into::into)
+  }
+
+  #[test]
+  fn try_run_rewrites_locations_in_build_script_output() -> Result<(), ForeignError> {
+    let fixture = TempDir::new("foreign-out-dir")?;
+    write_foreign_crate(
+      fixture.path(),
+      "foreign-out-dir",
+      "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+    )?;
+    fs::write(
+      fixture.child("build.rs"),
+      r#"
+use std::env;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+fn main() -> io::Result<()> {
+    let out_dir = env::var_os("OUT_DIR").ok_or(io::ErrorKind::NotFound)?;
+    fs::write(Path::new(&out_dir).join("generated.rs"), "pub fn need_u8(_: u8) {}\n")
+}
+"#,
+    )?;
+    write_stale_case(fixture.path(), "generated", "fn main() { foreign_out_dir::need_u8(\"wrong\"); }\n")?;
+    let child = capture_ignored_test_with("tests::build_script_output_child", |request| {
+      configure_foreign_child(request, fixture.path(), &fixture.child("target-root"));
+    });
+    ensure_silent_success(fixture, child, "a location in the output of a real build script is rewritten")
   }
 
   /// Check the manifest's exact inheritance set independent of the child's execution result.
@@ -581,24 +619,40 @@ fn main() {}
   #[test]
   #[ignore = "driven by try_run_sets_up_foreign_projects_and_normalizes_nested_path_dependencies via capture_ignored_test_with"]
   fn nested_dev_path_dependency_child() -> ChildResult {
-    let mut cases = trybuild::TestCases::new();
-    cases.compile_fail("tests/ui/nested.rs");
+    ensure_normalized_mismatch("tests/ui/nested.rs", "nested dev path dependency child", |actual| {
+      actual.contains("$NESTED_DEV/src/lib.rs")
+        && !actual.contains("$PARENT_DEP/nested/src/lib.rs")
+        && !actual.contains("/deps/parent/nested")
+    })
+  }
 
-    ensure_that(
-      cases.try_run(trybuild::Update::Verify),
-      "nested dev path dependency child",
-      |outcome| {
-        let diagnostic = outcome
-          .as_ref()
-          .ok()
-          .and_then(|report| report.cases.first())
-          .map(|case| &case.outcome);
-        matches!(diagnostic, Some(&Err(trybuild::TryBuildError::Diagnostics(trybuild::DiagnosticsError::Mismatch(ref detail))))
-        if detail.actual.contains("$NESTED_DEV/src/lib.rs")
-          && !detail.actual.contains("$PARENT_DEP/nested/src/lib.rs")
-          && !detail.actual.contains("/deps/parent/nested"))
-      },
+  #[test]
+  #[ignore = "driven by try_run_rewrites_locations_in_build_script_output via capture_ignored_test_with"]
+  fn build_script_output_child() -> ChildResult {
+    ensure_normalized_mismatch(
+      "tests/ui/generated.rs",
+      "the generated file's location names its crate and omits the line number",
+      |actual| actual.contains("--> $OUT_DIR[foreign-out-dir]/generated.rs\n") && !actual.contains("/out/generated.rs"),
     )
+  }
+
+  /// Run the compile-fail case at `path` against its stale snapshot. Require the normalized
+  /// diagnostic to satisfy `accepts`.
+  fn ensure_normalized_mismatch(path: &str, context: &'static str, accepts: fn(&str) -> bool) -> ChildResult {
+    let mut cases = trybuild::TestCases::new();
+    cases.compile_fail(path);
+
+    ensure_that(cases.try_run(trybuild::Update::Verify), context, |outcome| {
+      let diagnostic = outcome
+        .as_ref()
+        .ok()
+        .and_then(|report| report.cases.first())
+        .map(|case| &case.outcome);
+      let Some(&Err(trybuild::TryBuildError::Diagnostics(trybuild::DiagnosticsError::Mismatch(ref detail)))) = diagnostic else {
+        return false;
+      };
+      accepts(&detail.actual)
+    })
     .map(drop)
     .map_err(Box::new)
   }

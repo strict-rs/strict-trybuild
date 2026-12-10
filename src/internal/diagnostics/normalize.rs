@@ -25,6 +25,7 @@ use self::Normalization::MorePathDependencies;
 use self::Normalization::PathDependencies;
 use self::Normalization::RelativeToDir;
 use self::Normalization::RustLib;
+use self::Normalization::SeparateCrateNameInOutPath;
 use self::Normalization::StripCouldNotCompile;
 use self::Normalization::StripCouldNotCompile2;
 use self::Normalization::StripForMoreInformation;
@@ -111,6 +112,7 @@ normalizations! {
     UnindentSuggestion,
     CustomRegistry,
     MorePathDependencies,
+    SeparateCrateNameInOutPath,
     // New normalization steps are to be inserted here at the end so that any
     // snapshots saved before your normalization change remain passing.
 }
@@ -297,7 +299,7 @@ impl Filter<'_> {
 
     let mut other_crate = false;
     if line_lower.find(&target_dir_pat) == Some(indent.saturating_add(4)) {
-      other_crate = replace_out_dir(&mut line, indent, &target_dir_pat);
+      other_crate = replace_out_dir(&mut line, indent, &target_dir_pat, self.normalization);
     } else if let Some(i) = line_lower.find(&source_dir_pat) {
       if self.replace_source_dir(&mut line, &line_lower, indent, i, &source_dir_pat) {
         return line;
@@ -591,16 +593,19 @@ fn lower_slash(text: &str) -> String {
   text.to_ascii_lowercase().replace('\\', "/")
 }
 
-/// Rewrites a build-script `OUT_DIR` path to `$OUT_DIR[<crate>]` in place,
-/// returning whether a rewrite occurred. The target dir has already been matched
-/// at `indent + 4`; this scans the trailing components for `<crate>-<hash>/out`.
+/// Rewrites a build-script `OUT_DIR` path to `$OUT_DIR[<crate>]` in place and
+/// returns whether a rewrite occurred. The caller has already matched the target
+/// dir at `indent + 4`. This scans the components after it for
+/// `<crate>-<hash>/out`. From [`SeparateCrateNameInOutPath`] on, it also accepts
+/// `<crate>/<hash>/out`.
 #[allow(
   clippy::single_call_fn,
   reason = "OUT_DIR rewriting scans Cargo target components and replaces only validated crate-hash `out` paths"
 )]
-fn replace_out_dir(line: &mut String, indent: usize, target_dir_pat: &str) -> bool {
+fn replace_out_dir(line: &mut String, indent: usize, target_dir_pat: &str, normalization: Normalization) -> bool {
   let mut offset = indent.saturating_add(4).saturating_add(target_dir_pat.len());
   let mut out_dir_crate_name = None;
+  let mut last_component = None;
   while let Some(slash) = line.get(offset..).unwrap_or("").find('/') {
     let component = line.get(offset..offset.saturating_add(slash)).unwrap_or("");
     if component == "out"
@@ -612,10 +617,13 @@ fn replace_out_dir(line: &mut String, indent: usize, target_dir_pat: &str) -> bo
     }
     if is_out_dir_crate(component) {
       out_dir_crate_name = component.get(..component.len().saturating_sub(17));
+    } else if normalization >= SeparateCrateNameInOutPath && component.len() == 16 && is_ascii_lowercase_hex(component) {
+      out_dir_crate_name = last_component;
     } else {
       out_dir_crate_name = None;
     }
     offset = offset.saturating_add(slash).saturating_add(1);
+    last_component = Some(component);
   }
   false
 }

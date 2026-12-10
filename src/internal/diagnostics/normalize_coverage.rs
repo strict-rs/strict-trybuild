@@ -69,6 +69,29 @@ fn ensure_fragments<const COUNT: usize>(
   .map_err(Box::new)
 }
 
+/// Check that the newest normalization rewrites `input` to `expected` and that an earlier one keeps
+/// `input` unchanged.
+fn ensure_appended_rewrite(
+  input: &str,
+  expected: &str,
+  context: &'static str,
+) -> Result<normalize::Variations, Box<PredicateFailure<normalize::Variations>>> {
+  let fixture = Fixture::new();
+  ensure_that(normalize::diagnostics(input, &fixture.context()), context, |variations| {
+    variations.preferred() == expected && variations.any(|candidate| candidate == input)
+  })
+  .map_err(Box::new)
+}
+
+/// The result of comparing a rendered diagnostic with its input. Success and failure both keep the
+/// two texts.
+type InputComparison = Result<(String, &'static str), ComparisonFailure<String, &'static str>>;
+
+/// Check that the newest normalization keeps `input` unchanged.
+fn ensure_unchanged(input: &'static str, context: &'static str) -> InputComparison {
+  ensure_eq(Fixture::new().preferred(input), input, context)
+}
+
 #[test]
 fn trim_variation_any_and_concat_cover_empty_and_nonempty_paths() -> Result<(), Box<PredicateFailure<normalize::Variations>>> {
   let fixture = Fixture::new();
@@ -123,46 +146,62 @@ fn location_rewrites_cover_source_workspace_path_deps_registry_and_out_dir() -> 
 
 #[test]
 fn custom_registry_normalization_is_appended_and_preserves_historical_output() -> Result<(), Box<PredicateFailure<normalize::Variations>>> {
-  let fixture = Fixture::new();
-  let input = concat!(
-    "error: custom registry\n",
-    "--> /home/me/.cargo/registry/src/my-cdn.example.com-abcdef1234567890/demo-1.2.3/src/lib.rs:4:5\n",
-  );
-  let variations = normalize::diagnostics(input, &fixture.context());
-
-  ensure_that(
-    variations,
+  ensure_appended_rewrite(
+    concat!(
+      "error: custom registry\n",
+      "--> /home/me/.cargo/registry/src/my-cdn.example.com-abcdef1234567890/demo-1.2.3/src/lib.rs:4:5\n",
+    ),
+    "error: custom registry\n--> $CARGO/demo-$VERSION/src/lib.rs\n",
     "custom registry normalization is appended and preserves historical output",
-    |checked_variations| {
-      let preferred = checked_variations.preferred();
-      (preferred.contains("--> $CARGO/demo-$VERSION/src/lib.rs"))
-        && (checked_variations.any(|candidate| candidate == input))
-        && (!preferred.contains("my-cdn.example.com"))
-    },
   )
   .map(drop)
-  .map_err(Box::new)
+}
+
+#[test]
+fn separate_crate_name_normalization_is_appended_and_preserves_historical_output()
+-> Result<(), Box<PredicateFailure<normalize::Variations>>> {
+  ensure_appended_rewrite(
+    concat!(
+      "error: separate crate name\n",
+      "--> /workspace/target/debug/build/build_helper/0123456789abcdef/out/generated.rs:4:5\n",
+    ),
+    "error: separate crate name\n--> $OUT_DIR[build_helper]/generated.rs\n",
+    "separate crate name normalization is appended and preserves historical output",
+  )
+  .map(drop)
 }
 
 #[test]
 fn malformed_registry_paths_remain_unchanged() -> Result<(), ComparisonFailure<String, &'static str>> {
-  let fixture = Fixture::new();
-  let input = concat!(
-    "error: malformed registries\n",
-    "--> /cargo/registry/src/custom-abcdef123456789/demo/src/lib.rs:1:2\n",
-    "--> /cargo/registry/src/custom-ABCDEF1234567890/demo/src/lib.rs:3:4\n",
-    "--> /cargo/registry/src/custom-abcdef123456789g/demo/src/lib.rs:5:6\n",
-    "--> /cargo/registry/src/-abcdef1234567890/demo/src/lib.rs:7:8\n",
-    "--> /cargo/registry/src/unqualified/demo/src/lib.rs:9:10\n",
-    "--> /cargo/registry/src/custom-abcdef1234567890\n",
-    "--> /cargo/registry/source/custom-abcdef1234567890/demo/src/lib.rs:11:12\n",
-  );
-  let rendered = fixture.preferred(input);
-
-  ensure_eq(
-    rendered,
-    input,
+  ensure_unchanged(
+    concat!(
+      "error: malformed registries\n",
+      "--> /cargo/registry/src/custom-abcdef123456789/demo/src/lib.rs:1:2\n",
+      "--> /cargo/registry/src/custom-ABCDEF1234567890/demo/src/lib.rs:3:4\n",
+      "--> /cargo/registry/src/custom-abcdef123456789g/demo/src/lib.rs:5:6\n",
+      "--> /cargo/registry/src/-abcdef1234567890/demo/src/lib.rs:7:8\n",
+      "--> /cargo/registry/src/unqualified/demo/src/lib.rs:9:10\n",
+      "--> /cargo/registry/src/custom-abcdef1234567890\n",
+      "--> /cargo/registry/source/custom-abcdef1234567890/demo/src/lib.rs:11:12\n",
+    ),
     "malformed registry paths and source paths with similar names keep their original locations",
+  )
+  .map(drop)
+}
+
+#[test]
+fn out_paths_without_a_crate_and_hash_directory_remain_unchanged() -> Result<(), ComparisonFailure<String, &'static str>> {
+  ensure_unchanged(
+    concat!(
+      "error: malformed output directories\n",
+      "--> /workspace/target/debug/build/build_helper/0123456789abcde/out/generated.rs:1:2\n",
+      "--> /workspace/target/debug/build/build_helper/0123456789abcdef0/out/generated.rs:3:4\n",
+      "--> /workspace/target/debug/build/build_helper/0123456789ABCDEF/out/generated.rs:5:6\n",
+      "--> /workspace/target/debug/build/build_helper/0123456789abcdeg/out/generated.rs:7:8\n",
+      "--> /workspace/target/debug/build/build_helper/0123456789abcdef/nested/out/generated.rs:9:10\n",
+      "--> /workspace/target/0123456789abcdef/out/generated.rs:11:12\n",
+    ),
+    "an `out` directory keeps its location unless a crate directory and a hash directory precede it",
   )
   .map(drop)
 }
