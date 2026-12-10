@@ -27,6 +27,16 @@ mod tests {
   /// The dependency aliases deliberately inherited by the profile fixture.
   const INHERITED_ALIASES: [&str; 4] = ["normal_dep", "dev_dep", "target_dep", "target_dev_dep"];
 
+  /// The complete generated feature table for the feature fixture's source features.
+  const TRANSLATED_FEATURES: [(&str, &[&str]); 6] = [
+    ("build", &["feature-member/build"]),
+    ("chain", &["feature-member/chain", "dev"]),
+    ("dev", &["feature-member/dev", "helper/extra"]),
+    ("implicit", &["feature-member/implicit", "gated"]),
+    ("replaced", &["feature-member/replaced"]),
+    ("weak", &["feature-member/weak", "opt/extra"]),
+  ];
+
   /// Temporary projects, silent child captures, the human run, and the generated lockfile.
   type ForeignObservations = (
     [TempDir; 3],
@@ -331,32 +341,110 @@ fn main() {
     Ok(())
   }
 
+  /// Run the pass case of the crate at `member`, then require the child to succeed silently and the
+  /// generated manifest for `package` to satisfy `accepts`.
+  fn ensure_generated_pass(
+    fixture: TempDir,
+    member: &Path,
+    package: &str,
+    context: &'static str,
+    accepts: fn(&GeneratedManifest) -> bool,
+  ) -> Result<(), WorkspaceError> {
+    let target = fixture.child("target-root");
+    let child = capture_ignored_test_with("tests::pass_foreign_case_child", |request| {
+      configure_foreign_child(request, member, &target);
+    });
+    let generated_path = target.join("tests/trybuild").join(package).join("Cargo.toml");
+    let generated = fs::read_to_string(generated_path).map(|source| toml::from_str::<toml::Table>(&source));
+    ensure_that((fixture, child, generated), context, |checked| {
+      checked
+        .1
+        .as_ref()
+        .is_ok_and(|capture| capture.output.status.success() && capture.output.stderr.is_empty())
+        && accepts(&checked.2)
+    })
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(Into::into)
+  }
+
   #[test]
   fn generated_project_inherits_the_workspace_profile_and_only_used_dependencies() -> Result<(), WorkspaceError> {
     let workspace = TempDir::new("foreign-profile")?;
     let member = workspace.child("member");
-    let target = workspace.child("target-root");
     write_profile_workspace(&workspace, &member)?;
-
-    let child = capture_ignored_test_with("tests::pass_foreign_case_child", |request| {
-      configure_foreign_child(request, &member, &target);
-    });
-    let generated_path = target.join("tests/trybuild/profile-member/Cargo.toml");
-    let generated = fs::read_to_string(generated_path).map(|source| toml::from_str::<toml::Table>(&source));
-    ensure_that(
-      (workspace, child, generated),
+    ensure_generated_pass(
+      workspace,
+      &member,
+      "profile-member",
       "the case and member build script use their respective profiles, and the generated manifest inherits only UI dependencies",
-      |checked| {
-        checked
-          .1
-          .as_ref()
-          .is_ok_and(|capture| capture.output.status.success() && capture.output.stderr.is_empty())
-          && retains_used_inheritance(&checked.2)
-      },
+      retains_used_inheritance,
     )
-    .map(drop)
-    .map_err(Box::new)
-    .map_err(Into::into)
+  }
+
+  /// Materialize a crate whose features name a dev-dependency, a build-dependency, an optional
+  /// dependency, and an optional dependency that a same-named dev-dependency replaces in the
+  /// generated project. Each dependency is a library with an `extra` feature.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "the feature fixture defines every dependency kind a feature entry can name for the real generated-manifest check"
+  )]
+  fn write_feature_crate(fixture: &TempDir, member: &Path) -> Result<(), WorkspaceError> {
+    for name in ["helper", "opt", "builder", "gated"] {
+      write_library(
+        &fixture.child("deps").join(name),
+        &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nextra = []\n"),
+        "pub fn witness() {}\n",
+      )?;
+    }
+    write_library(
+      member,
+      r#"
+[package]
+name = "feature-member"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+opt = { path = "../deps/opt", optional = true }
+gated = { path = "../deps/gated", optional = true }
+
+[dev-dependencies]
+helper = { path = "../deps/helper" }
+opt = { path = "../deps/opt" }
+
+[build-dependencies]
+builder = { path = "../deps/builder" }
+
+[features]
+build = ["builder/extra"]
+chain = ["dev"]
+dev = ["helper/extra"]
+implicit = ["gated"]
+replaced = ["opt"]
+weak = ["opt?/extra"]
+"#,
+      "pub fn witness() {}\n",
+    )?;
+    fs::write(member.join("build.rs"), "fn main() {}\n")?;
+    write_pass_fixture(member, "fn main() {\n    helper::witness();\n    opt::witness();\n}\n")?;
+    Ok(())
+  }
+
+  #[test]
+  fn generated_project_keeps_feature_entries_naming_its_declared_dependencies() -> Result<(), WorkspaceError> {
+    let fixture = TempDir::new("foreign-features")?;
+    let member = fixture.child("project");
+    write_feature_crate(&fixture, &member)?;
+    ensure_generated_pass(
+      fixture,
+      &member,
+      "feature-member",
+      "Cargo accepts the generated manifest, whose features keep entries naming declared dependencies or features and drop the rest",
+      translates_features,
+    )
   }
 
   #[test]
@@ -402,14 +490,36 @@ fn main() {}
     reason = "the generated manifest oracle checks parsed dependency aliases separately from compilation under the inherited profile"
   )]
   fn retains_used_inheritance(generated: &GeneratedManifest) -> bool {
-    generated
-      .as_ref()
-      .ok()
-      .and_then(|decoded| decoded.as_ref().ok())
+    decoded_manifest(generated)
       .and_then(|manifest| manifest.get("workspace"))
       .and_then(|workspace| workspace.get("dependencies"))
       .and_then(toml::Value::as_table)
       .is_some_and(|deps| deps.len() == INHERITED_ALIASES.len() && INHERITED_ALIASES.into_iter().all(|alias| deps.contains_key(alias)))
+  }
+
+  /// Check the generated feature table against the fixture's complete expected translation.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "the feature oracle compares the parsed generated feature table with every expected entry independently of compilation"
+  )]
+  fn translates_features(generated: &GeneratedManifest) -> bool {
+    decoded_manifest(generated)
+      .and_then(|manifest| manifest.get("features"))
+      .and_then(toml::Value::as_table)
+      .is_some_and(|features| {
+        features.len() == TRANSLATED_FEATURES.len()
+          && TRANSLATED_FEATURES.iter().all(|&(name, enables)| {
+            features
+              .get(name)
+              .and_then(toml::Value::as_array)
+              .is_some_and(|values| values.iter().map(toml::Value::as_str).eq(enables.iter().copied().map(Some)))
+          })
+      })
+  }
+
+  /// The generated manifest, when it was both read and decoded.
+  fn decoded_manifest(generated: &GeneratedManifest) -> Option<&toml::Table> {
+    generated.as_ref().ok().and_then(|decoded| decoded.as_ref().ok())
   }
 
   #[test]

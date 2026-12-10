@@ -63,7 +63,7 @@ strict-test-support = { workspace = true, features = ["snapbox"] }
 # ─── Shared dependencies (populate here; members refer via `.workspace = true`) ─
 [workspace.dependencies]
 # Dependencies
-chrono = { version = "0.5.0", default-features = false, features = ["now"], git = "https://github.com/strict-rs/strict-chrono.git", branch = "strict" }
+chrono = { version = "0.5.0", default-features = false, features = ["now"], path = "../strict-chrono"}
 dissimilar = "1.0"
 glob = "0.3"
 serde_derive = "1.0.230"
@@ -77,23 +77,33 @@ trybuild-build-directives = { version = "1", path = "trybuild-build-directives" 
 automod = "1.0.17"
 
 # Shared strict-ecosystem dependencies used by the local automation and tests.
-template-core = { version = "0.5.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-template-stask = { version = "0.5.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-strict-test-support = { version = "0.1.1", git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main"}
-strict-standard = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-standard-rs.git", branch = "main"}
+template-core = { version = "0.6.0", path = "../template-rs/crates/template-core"}
+template-stask = { version = "0.6.0", path = "../template-rs/crates/template-stask"}
+strict-test-support = { version = "0.2.0", path = "../strict-standard-rs/crates/strict-test-support"}
+strict-standard = { version = "0.2.0", path = "../strict-standard-rs/crates/strict-standard"}
 
 # Product dependencies shared with the root package.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = { version = "2.1.0", branch = "strict", git = "https://github.com/strict-rs/strict-thiserror.git"}
+thiserror = { version = "2.1.0", path = "../strict-thiserror"}
 toml = "1.2"
-parking_lot = { version = "0.13" }
+parking_lot = { version = "0.13", path = "../parking_lot" }
 
 [patch.crates-io]
 trybuild = { path = ".", version = "1" }
-thiserror = {  version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
-thiserror-impl = { version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "strict" }
-proc-macro2 = { version = "1.0.107", git = "https://github.com/strict-rs/strict-proc-macro.git", branch = "master" }
+thiserror = {  version = "2.1.0", path = "../strict-thiserror"}
+thiserror-impl = { version = "2.1.0", path = "../strict-thiserror/impl"}
+proc-macro2 = { version = "1.0.107", path = "../strict-proc-macro"}
+"bpaf" = {  version = "0.10.0", path = "../strict-bpaf" }
+"chrono" = {  version = "0.5.0", path = "../strict-chrono" }
+"lock_api" = {  version = "0.5.0", path = "../parking_lot/lock_api" }
+"logos" = {  version = "0.17.0", path = "../strict-logos" }
+"logos-codegen" = {  version = "0.17.0", path = "../strict-logos/logos-codegen" }
+"logos-derive" = {  version = "0.17.0", path = "../strict-logos/logos-derive" }
+"parking_lot" = {  version = "0.13.0", path = "../parking_lot" }
+"parking_lot_core" = {  version = "0.10.0", path = "../parking_lot/core" }
+"rowan" = {  version = "0.17.0", path = "../strict-rowan" }
+"taplo" = {  version = "0.16.0", path = "../strict-taplo/crates/taplo" }
 
 [patch."https://github.com/strict-rs/strict-trybuild.git"]
 trybuild = { path = "." }

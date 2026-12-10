@@ -14,7 +14,6 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::iter;
 use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
@@ -449,7 +448,7 @@ fn make_manifest(
     target.dependencies.extend(dev_dependencies);
   }
 
-  let features = prune_features(source_manifest.features, &dependencies, &targets, has_lib_target, &crate_name);
+  let features = prune_features(&source_manifest.features, &dependencies, &targets, has_lib_target, &crate_name);
 
   let mut workspace_dependencies = workspace_manifest.workspace.dependencies;
   workspace_dependencies
@@ -546,31 +545,72 @@ fn merge_dependencies(
   dependencies
 }
 
-/// Prunes each feature's `dep:<name>` enables to those naming an optional
-/// dependency, prefixing the crate's own `<crate>/<feature>` enable when it
-/// exposes a library target.
+/// Rewrites each feature's entries in terms of the generated project's
+/// dependency tables, dropping entries that name nothing declared there, and
+/// prefixes the crate's own `<crate>/<feature>` enable when it exposes a
+/// library target.
+///
+/// The `<crate>/<feature>` edge cannot reach the crate's dev-dependencies,
+/// because Cargo never activates a dependency's dev-dependencies for its
+/// dependents. The generated project declares those dev-dependencies itself, so
+/// each feature keeps its own `<dependency>/<feature>` entries to build them
+/// with the features the test binary was built with.
 #[allow(
   clippy::single_call_fn,
-  reason = "feature pruning retains only valid optional dependency enables and prefixes the crate-under-test feature edge when a library \
-            exists"
+  reason = "feature translation keeps every source entry the generated dependency tables satisfy and prefixes the crate-under-test \
+            feature edge when a library exists"
 )]
 fn prune_features(
-  mut features: Map<String, Vec<String>>,
+  features: &Map<String, Vec<String>>,
   dependencies: &Map<String, Dependency>,
   targets: &Map<String, TargetDependencies>,
   has_lib_target: bool,
   crate_name: &str,
 ) -> Map<String, Vec<String>> {
-  for (feature, enables) in &mut features {
-    enables.retain(|en| {
-      en.strip_prefix("dep:")
-        .is_some_and(|dep_name| dependencies_named(dep_name, dependencies, targets).any(|dependency| dependency.optional))
-    });
-    if has_lib_target {
-      drop(enables.splice(0..0, iter::once(format!("{crate_name}/{feature}"))));
-    }
-  }
   features
+    .iter()
+    .map(|(feature, enables)| {
+      let crate_enable = has_lib_target.then(|| format!("{crate_name}/{feature}"));
+      let kept = enables
+        .iter()
+        .filter_map(|enable| generated_enable(enable, features, dependencies, targets));
+      (feature.clone(), crate_enable.into_iter().chain(kept).collect())
+    })
+    .collect()
+}
+
+/// Rewrites one source feature entry for the generated project, or returns
+/// `None` when the entry names nothing the generated project declares.
+///
+/// `dep:<name>` stays only for an optional dependency. `<name>/<feature>` stays
+/// for any declared dependency. The weak `<name>?/<feature>` stays while some
+/// declaration of `<name>` is optional and becomes `<name>/<feature>` when
+/// every declaration is required, because a dev-dependency that replaced an
+/// optional dependency is always present. A plain `<name>` stays when it names
+/// another feature or an optional dependency's implicit feature.
+#[allow(
+  clippy::single_call_fn,
+  reason = "entry translation applies Cargo's feature-value grammar to one source entry against the generated dependency tables"
+)]
+fn generated_enable(
+  enable: &str,
+  features: &Map<String, Vec<String>>,
+  dependencies: &Map<String, Dependency>,
+  targets: &Map<String, TargetDependencies>,
+) -> Option<String> {
+  let is_declared = |name: &str| dependencies_named(name, dependencies, targets).next().is_some();
+  let is_optional = |name: &str| dependencies_named(name, dependencies, targets).any(|dependency| dependency.optional);
+  if let Some(dependency) = enable.strip_prefix("dep:") {
+    return is_optional(dependency).then(|| enable.to_owned());
+  }
+  match enable.split_once('/') {
+    Some((dependency, feature)) => match dependency.strip_suffix('?') {
+      Some(weak_dependency) if is_optional(weak_dependency) => Some(enable.to_owned()),
+      Some(weak_dependency) => is_declared(weak_dependency).then(|| format!("{weak_dependency}/{feature}")),
+      None => is_declared(dependency).then(|| enable.to_owned()),
+    },
+    None => (features.contains_key(enable) || is_optional(enable)).then(|| enable.to_owned()),
+  }
 }
 
 /// Visits every declaration of a dependency name across the merged top-level
@@ -921,6 +961,7 @@ mod tests {
   /// Feature pruning with and without a library target.
   type FeaturePruning = (Map<String, Vec<String>>, Map<String, Vec<String>>);
 
+  use std::iter;
   use std::path::PathBuf;
 
   use strict_test_support::TempDir;
@@ -1312,10 +1353,11 @@ mod tests {
   }
 
   #[test]
-  fn prune_features_keeps_only_optional_dependency_enables() -> TestResult<FeaturePruning> {
+  fn prune_features_keeps_entries_the_generated_dependencies_declare() -> TestResult<FeaturePruning> {
     let mut dependencies = Map::new();
     let _top = dependencies.insert("top".to_owned(), dependency(true));
     let _plain = dependencies.insert("plain".to_owned(), dependency(false));
+    let _lazy = dependencies.insert("lazy".to_owned(), dependency(true));
     let mut target_dependencies = Map::new();
     let _target_dep = target_dependencies.insert("targeted".to_owned(), dependency(true));
     let mut targets = Map::new();
@@ -1324,28 +1366,39 @@ mod tests {
       dev_dependencies: Map::new(),
     });
     let mut features = Map::new();
-    let _feature = features.insert("feat".to_owned(), vec![
-      "dep:top".to_owned(),
-      "dep:targeted".to_owned(),
-      "dep:plain".to_owned(),
-      "plain".to_owned(),
-    ]);
+    let _feature = features.insert(
+      "feat".to_owned(),
+      Vec::from(
+        [
+          "dep:top", "dep:targeted", "dep:plain", "plain", "lazy", "other", "missing", "plain/extra", "targeted/extra", "missing/extra",
+          "top?/extra", "plain?/extra", "missing?/extra",
+        ]
+        .map(str::to_owned),
+      ),
+    );
+    let _other = features.insert("other".to_owned(), Vec::new());
 
-    let with_lib = prune_features(features.clone(), &dependencies, &targets, true, "demo");
-    let without_lib = prune_features(features, &dependencies, &targets, false, "demo");
+    let with_lib = prune_features(&features, &dependencies, &targets, true, "demo");
+    let without_lib = prune_features(&features, &dependencies, &targets, false, "demo");
     ensure_that(
       (with_lib, without_lib),
-      "pruning retains optional dependency enables and the library self prefix",
+      "translation keeps entries naming declared dependencies or features, makes weak entries on required dependencies strong, and \
+       prefixes the library edge",
       |observation| {
+        let kept = [
+          "dep:top", "dep:targeted", "lazy", "other", "plain/extra", "targeted/extra", "top?/extra", "plain/extra",
+        ];
         let checked_with_lib = &observation.0;
         let checked_without_lib = &observation.1;
 
-        checked_with_lib
-          .get("feat")
-          .is_some_and(|enables| enables == &["demo/feat", "dep:top", "dep:targeted"])
-          && checked_without_lib
+        checked_with_lib.len() == 2
+          && checked_with_lib
             .get("feat")
-            .is_some_and(|enables| enables == &["dep:top", "dep:targeted"])
+            .is_some_and(|enables| enables.iter().map(String::as_str).eq(iter::once("demo/feat").chain(kept)))
+          && checked_with_lib.get("other").is_some_and(|enables| enables == &["demo/other"])
+          && checked_without_lib.len() == 2
+          && checked_without_lib.get("feat").is_some_and(|enables| enables == &kept)
+          && checked_without_lib.get("other").is_some_and(Vec::is_empty)
       },
     )
     .map(drop)
