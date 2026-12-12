@@ -1,16 +1,9 @@
-# cargo-deny configuration.
-#
-# See https://embarkstudios.github.io/cargo-deny/ for the full schema. This
-# template configures strict-but-reasonable defaults:
-#   - workspace crates have `publish = false` and carry the repo's ARR LICENSE,
-#     which is not SPDX-expressible; ignore the license check for them.
-#   - allow the permissive licenses commonly found on crates.io; reject anything
-#     else so copyleft dependencies surface before they ship.
-#   - ban non-crates.io sources and duplicate versions.
+# Cargo-deny checks published third-party licenses and admits the two configured indexes.
+# Private packages are unpublished or restricted to the strict registry.
 
 [licenses]
 confidence-threshold = 0.9
-private = { ignore = true }
+private = { ignore = true, registries = ["strict"] }
 allow = [
   "MIT",
   "Apache-2.0",
@@ -36,21 +29,10 @@ external-default-features  = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = [
+  "https://cargo.snoogans.dev/api/v1/crates/",
   "https://github.com/rust-lang/crates.io-index",
 ]
-allow-git = [
-  "https://github.com/earthlings-dev/strict-standard-rs.git",
-  "https://github.com/earthlings-dev/strict-test-support-rs.git",
-  "https://github.com/earthlings-dev/template-rs.git",
-  "https://github.com/microsoft/windows-rs.git",
-  "https://github.com/strict-rs/strict-bpaf.git",
-  "https://github.com/strict-rs/strict-chrono.git",
-  "https://github.com/strict-rs/strict-logos.git",
-  "https://github.com/strict-rs/strict-rowan.git",
-  "https://github.com/strict-rs/strict-taplo.git",
-  "https://github.com/strict-rs/strict-thiserror.git",
-  "https://github.com/strict-rs/strict-proc-macro.git",
-]
+allow-git = []
 
 [advisories]
 yanked = "deny"

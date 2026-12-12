@@ -1,11 +1,11 @@
 [workspace]
-members = ["./", "stask", "trybuild-build-directives"]
+members = ["./", "trybuild-build-directives"]
 exclude = ["./fuzz"]
 resolver = "3"
 
 # ─── Default metadata inherited by every member crate ───────────────────────
 [workspace.package]
-version = "1.0.127"
+version = "1.0.128"
 authors = ["David Tolnay <dtolnay@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 categories = ["development-tools::testing"]
 description = "Test harness for ui tests of compiler diagnostics"
@@ -21,13 +21,14 @@ publish = false
 
 [package]
 name = "trybuild"
+publish = ["strict"]
 version.workspace = true
 authors.workspace = true
 categories.workspace = true
 description.workspace = true
 documentation.workspace = true
 edition = { workspace = true }
-exclude = ["build.rs", "screenshots/*"]
+include = ["build.rs", "src/**", "tests/**", "LICENSE-*", "README.md"]
 keywords.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -63,7 +64,7 @@ strict-test-support = { workspace = true, features = ["snapbox"] }
 # ─── Shared dependencies (populate here; members refer via `.workspace = true`) ─
 [workspace.dependencies]
 # Dependencies
-chrono = { version = "0.5.0", default-features = false, features = ["now"], path = "../strict-chrono"}
+chrono = { version = "0.5.0", registry = "strict", default-features = false, features = ["now"] }
 dissimilar = "1.0"
 glob = "0.3"
 serde_derive = "1.0.230"
@@ -71,42 +72,26 @@ target-tuple = "1"
 termcolor = "1.4.1"
 
 # Build dependencies
-trybuild-build-directives = { version = "1", path = "trybuild-build-directives" }
+trybuild-build-directives = { version = "=1.0.128", path = "trybuild-build-directives", registry = "strict" }
 
 # Dev dependencies
 automod = "1.0.17"
 
-# Shared strict-ecosystem dependencies used by the local automation and tests.
-template-core = { version = "0.6.0", path = "../template-rs/crates/template-core"}
-template-stask = { version = "0.6.0", path = "../template-rs/crates/template-stask"}
-strict-test-support = { version = "0.2.0", path = "../strict-standard-rs/crates/strict-test-support"}
-strict-standard = { version = "0.2.0", path = "../strict-standard-rs/crates/strict-standard"}
+# Shared runtime and test dependencies.
+strict-test-support = { version = "0.2.0", registry = "strict" }
+strict-standard = { version = "0.2.0", registry = "strict" }
 
 # Product dependencies shared with the root package.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = { version = "2.1.0", path = "../strict-thiserror"}
+thiserror = { version = "2.1.0", registry = "strict" }
 toml = "1.2"
-parking_lot = { version = "0.13", path = "../parking_lot" }
+parking_lot = { version = "0.13.1", registry = "strict" }
 
 [patch.crates-io]
-trybuild = { path = ".", version = "1" }
-thiserror = {  version = "2.1.0", path = "../strict-thiserror"}
-thiserror-impl = { version = "2.1.0", path = "../strict-thiserror/impl"}
-proc-macro2 = { version = "1.0.107", path = "../strict-proc-macro"}
-"bpaf" = {  version = "0.10.0", path = "../strict-bpaf" }
-"chrono" = {  version = "0.5.0", path = "../strict-chrono" }
-"lock_api" = {  version = "0.5.0", path = "../parking_lot/lock_api" }
-"logos" = {  version = "0.17.0", path = "../strict-logos" }
-"logos-codegen" = {  version = "0.17.0", path = "../strict-logos/logos-codegen" }
-"logos-derive" = {  version = "0.17.0", path = "../strict-logos/logos-derive" }
-"parking_lot" = {  version = "0.13.0", path = "../parking_lot" }
-"parking_lot_core" = {  version = "0.10.0", path = "../parking_lot/core" }
-"rowan" = {  version = "0.17.0", path = "../strict-rowan" }
-"taplo" = {  version = "0.16.0", path = "../strict-taplo/crates/taplo" }
-
-[patch."https://github.com/strict-rs/strict-trybuild.git"]
-trybuild = { path = "." }
+proc-macro2 = { version = "=1.0.108", registry = "strict" }
+quote = { version = "=1.0.48", registry = "strict" }
+syn = { version = "=3.0.11", registry = "strict" }
 
 [lints]
 workspace = true

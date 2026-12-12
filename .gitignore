@@ -17,7 +17,7 @@ cov/
 # Rustfmt backup
 **/*.bk
 
-# Intentionally do not lock
+# Track the product and runner lockfiles separately.
 Cargo.lock
 
 # Editor / IDE
@@ -34,3 +34,5 @@ Thumbs.db
 .envrc
 .direnv/
 !/Cargo.lock
+!/stask/Cargo.lock
+/stask/target/
