@@ -5,7 +5,7 @@ resolver = "3"
 
 # ─── Default metadata inherited by every member crate ───────────────────────
 [workspace.package]
-version = "1.0.128"
+version = "1.0.129"
 authors = ["David Tolnay <dtolnay@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 categories = ["development-tools::testing"]
 description = "Test harness for ui tests of compiler diagnostics"
@@ -13,11 +13,9 @@ documentation = "https://docs.rs/trybuild"
 edition = "2024"
 keywords = ["macros", "testing", "dev-dependencies"]
 license = "MIT OR Apache-2.0"
-license-file = "LICENSE-APACHE"
 repository = "https://github.com/strict-rs/strict-trybuild"
 rust-version = "1.100"
 readme       = "README.md"
-publish = false
 
 [package]
 name = "trybuild"
@@ -31,6 +29,7 @@ edition = { workspace = true }
 include = ["build.rs", "src/**", "tests/**", "LICENSE-*", "README.md"]
 keywords.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 rust-version = { workspace = true }
 
@@ -72,7 +71,7 @@ target-tuple = "1"
 termcolor = "1.4.1"
 
 # Build dependencies
-trybuild-build-directives = { version = "=1.0.128", path = "trybuild-build-directives", registry = "strict" }
+trybuild-build-directives = { version = "=1.0.129", path = "trybuild-build-directives", registry = "strict" }
 
 # Dev dependencies
 automod = "1.0.17"
