@@ -10,7 +10,7 @@ my [procedural macros workshop at Rust Latam][workshop].
 
 ```rust
 #[test]
-fn ui() {
+fn ui() -> Result<(), trybuild::TryBuildError> {
     let mut t = trybuild::TestCases::new();
     t.pass("tests/01-parse-header.rs");
     t.pass("tests/02-parse-body.rs");
@@ -20,7 +20,7 @@ fn ui() {
     //t.pass("tests/06-make-work-in-function.rs");
     //t.pass("tests/07-init-array.rs");
     //t.compile_fail("tests/08-ident-span.rs");
-    t.run().unwrap();
+    t.run()
 }
 ```
 

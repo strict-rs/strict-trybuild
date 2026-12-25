@@ -1,22 +1,18 @@
-# AGENTS.md
+<!-- Do not edit; generated file. -->
 
-Scope: `fuzz/` — a standalone `cargo-fuzz` package (its own `[workspace]`, not a member of the parent crate's workspace; `name = "fuzz"`, `publish = false`, version tracks the parent trybuild version). Root `AGENTS.md` owns the overall command matrix.
+# Diagnostic normalizer fuzz target
 
-## The one target: `normalize`
+`fuzz/Cargo.toml` owns an independent, private Cargo workspace. Match its package version to `trybuild`. Keep its strict lint policy and its direct dependency on `libfuzzer-sys`. Check the graph whenever the normalizer gains an import.
 
-`fuzz_targets/normalize.rs` fuzzes the diagnostics normalizer (`normalize::diagnostics`). It does **not** depend on the trybuild crate; instead it white-box reconstructs the needed slice of the library's private `crate::internal` module tree with `#[path]` declarations mirroring `src/internal.rs`, `src/internal/sys.rs`, and `src/internal/diagnostics.rs`, so the engine files' `pub(in crate::internal)` visibilities and `crate::internal::…` paths resolve exactly as under `lib.rs` and `src/` needs no fuzz-only edits. The `fuzz_target!` entry lives inside that reconstructed module for the same visibility reason.
+`fuzz_targets/normalize.rs` exercises the library's `normalize::diagnostics` inside `crate::internal`. Keep the normalizer free of test wiring. The library registers its snapshot cases in `src/internal/diagnostics.rs`.
 
-Consequence for library work: the files this target `#[path]`-includes (notably `src/internal/diagnostics/normalize.rs`) must stay free of test wiring — that is why the normalizer snapshot tests are declared from `src/internal/diagnostics.rs` instead (see `../src/AGENTS.md`).
+Supply directories as borrowed paths with trailing separators. Keep the absolute and project-relative source directories consistent. Exercise both dependency classes with the nested path below the parent so the longest matching root can win.
 
-## Commands
-
-Requires nightly plus `cargo-fuzz`:
+Use nightly for the independent check and lint. A fuzz campaign requires a separate request.
 
 ```sh
-cargo fuzz check           # build the target without running
-cargo fuzz run normalize   # fuzz
+cargo +nightly check --manifest-path fuzz/Cargo.toml --all-targets
+cargo +nightly clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 ```
 
-## Manifest notes
-
-`fuzz/Cargo.toml` embeds the same strict rustc/rustdoc/clippy lint policy as the parent crate (unsafe forbidden, pedantic/nursery at deny, panic/unwrap/print bans), so fuzz-target code is held to library standards. Dependencies: `libfuzzer-sys`, `automod`, `serde`/`serde_derive`, and the `strict-test-support` git dependency.
+With `cargo-fuzz` installed, `cargo fuzz check` builds the target, and `cargo fuzz run normalize` starts a campaign.

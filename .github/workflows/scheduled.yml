@@ -14,6 +14,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  TEMPLATE_CLI_VERSION: ${{ vars.TEMPLATE_CLI_VERSION }}
+  TEMPLATE_RUST_TOOLCHAIN: ${{ vars.TEMPLATE_RUST_TOOLCHAIN }}
+  CARGO_REGISTRIES_CARGO_UPGRADE_TOKEN: ${{ secrets.CARGO_REGISTRIES_CARGO_UPGRADE_TOKEN }}
+  CARGO_REGISTRIES_CARGO_STRICT_TOKEN: ${{ secrets.CARGO_REGISTRIES_CARGO_STRICT_TOKEN }}
+  CARGO_REGISTRIES_STRICT_TOKEN: ${{ secrets.CARGO_REGISTRIES_STRICT_TOKEN }}
 
 jobs:
   deep-checks:
@@ -23,23 +28,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install the template workflow
-        run: cargo install --git https://github.com/earthlings-dev/template-rs.git --branch main --bin template template-cli
-
-      # The installed command remains the single source of truth for
-      # toolchains, components, targets, and every Cargo tool.
-      - name: Bootstrap toolchains, components, targets, and tools
-        run: template init
+      - uses: ./.github/actions/setup-template
 
       - name: template audit
         run: template audit
 
-      # Enforces the TOTAL and per-file coverage floors (see
-      # the installed Cargo coverage workflow), writes summary.txt /
-      # lcov.info / html/ / mode.txt under cov/, and refreshes the full badge
-      # set.
       - name: template coverage --per-file
         run: template coverage --per-file
 
@@ -53,5 +46,11 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: coverage-reports
-          path: cov/
+          path: |
+            cov/summary.txt
+            cov/lcov.info
+            cov/mode.txt
+            stask/cov/summary.txt
+            stask/cov/lcov.info
+            stask/cov/mode.txt
           retention-days: 14

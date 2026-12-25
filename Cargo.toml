@@ -1,15 +1,14 @@
 [workspace]
 members = ["./", "trybuild-build-directives"]
-exclude = ["./fuzz"]
+exclude = ["fuzz", "stask"]
 resolver = "3"
 
 # ─── Default metadata inherited by every member crate ───────────────────────
 [workspace.package]
-version = "1.0.129"
+version = "1.0.131"
 authors = ["David Tolnay <dtolnay@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 categories = ["development-tools::testing"]
 description = "Test harness for ui tests of compiler diagnostics"
-documentation = "https://docs.rs/trybuild"
 edition = "2024"
 keywords = ["macros", "testing", "dev-dependencies"]
 license = "MIT OR Apache-2.0"
@@ -19,14 +18,13 @@ readme       = "README.md"
 
 [package]
 name = "trybuild"
-publish = ["strict"]
+publish = ["cargo-strict"]
 version.workspace = true
 authors.workspace = true
 categories.workspace = true
 description.workspace = true
-documentation.workspace = true
 edition = { workspace = true }
-include = ["build.rs", "src/**", "tests/**", "LICENSE-*", "README.md"]
+include = ["/build.rs", "/src/**/*.rs", "/src/tests/inputs/*.stderr", "/src/tests/snapshots/*.snap", "/tests/**/*.rs", "/tests/ui/*.stderr", "/LICENSE-*", "/README.md"]
 keywords.workspace = true
 license.workspace = true
 readme.workspace = true
@@ -35,13 +33,12 @@ rust-version = { workspace = true }
 
 [features]
 # Experimental: highlight the diff between the expected and actual compiler
-# output. Currently unix-only. If you test this out, please provide any feedback
+# output on non-Windows targets. If you test this out, please provide any feedback
 # in https://github.com/dtolnay/trybuild/issues/41.
 diff = ["dep:dissimilar"]
 
 [dependencies]
 chrono.workspace = true
-dissimilar = { workspace = true, optional = true }
 glob.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
@@ -53,6 +50,9 @@ thiserror.workspace = true
 toml.workspace = true
 strict-standard.workspace = true
 
+[target.'cfg(not(windows))'.dependencies]
+dissimilar = { workspace = true, optional = true }
+
 [build-dependencies]
 trybuild-build-directives.workspace = true
 
@@ -63,7 +63,7 @@ strict-test-support = { workspace = true, features = ["snapbox"] }
 # ─── Shared dependencies (populate here; members refer via `.workspace = true`) ─
 [workspace.dependencies]
 # Dependencies
-chrono = { version = "0.5.0", registry = "strict", default-features = false, features = ["now"] }
+chrono = { version = "0.5.3", registry = "cargo-strict", default-features = false, features = ["now"] }
 dissimilar = "1.0"
 glob = "0.3"
 serde_derive = "1.0.230"
@@ -71,26 +71,26 @@ target-tuple = "1"
 termcolor = "1.4.1"
 
 # Build dependencies
-trybuild-build-directives = { version = "=1.0.129", path = "trybuild-build-directives", registry = "strict" }
+trybuild-build-directives = { version = "=1.0.131", path = "trybuild-build-directives", registry = "cargo-strict" }
 
 # Dev dependencies
 automod = "1.0.17"
 
 # Shared runtime and test dependencies.
-strict-test-support = { version = "0.2.0", registry = "strict" }
-strict-standard = { version = "0.2.0", registry = "strict" }
+strict-test-support = { version = "0.5.4", registry = "cargo-strict" }
+strict-standard = { version = "0.5.4", registry = "cargo-strict" }
 
 # Product dependencies shared with the root package.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = { version = "2.1.0", registry = "strict" }
+thiserror = { version = "2.1.2", registry = "cargo-strict" }
 toml = "1.2"
-parking_lot = { version = "0.13.1", registry = "strict" }
+parking_lot = { version = "0.13.4", registry = "cargo-upgrade" }
 
 [patch.crates-io]
-proc-macro2 = { version = "=1.0.108", registry = "strict" }
-quote = { version = "=1.0.48", registry = "strict" }
-syn = { version = "=3.0.11", registry = "strict" }
+proc-macro2 = { version = "1.0.113", registry = "cargo-upgrade" }
+quote = { version = "1.0.50", registry = "cargo-upgrade" }
+syn = { version = "3.0.14", registry = "cargo-upgrade" }
 
 [lints]
 workspace = true

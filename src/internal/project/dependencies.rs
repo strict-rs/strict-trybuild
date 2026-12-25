@@ -18,7 +18,7 @@ use serde::ser::SerializeMap as _;
 use serde::ser::Serializer;
 use serde_derive::Deserialize;
 use serde_derive::Serialize;
-use serde_json::Value;
+use toml::Value;
 
 use crate::internal::error;
 use crate::internal::project::ProjectError;
@@ -476,6 +476,12 @@ branch = "main"
 git = "https://example.com/repo.git"
 package = "actual"
 "#;
+  const NATIVE_FIELDS: &str = r#"[dep]
+count = 7
+enabled = false
+observed = 1979-05-27T07:32:00-07:00
+text = "1979-05-27T07:32:00-07:00"
+"#;
   const VERSION_DEP: &str = r#"[dep]
 version = "1.0.0"
 "#;
@@ -806,6 +812,34 @@ default-features = true
     })
     .map(drop)
     .map_err(Box::new)
+  }
+
+  /// A date and a quoted date must stay distinct when Cargo fields pass through the model.
+  fn ensure_native_fields<T>(rest: impl Fn(&T) -> &Map<String, Value>) -> Result<RoundTrip<T>, RoundTripFailure<T>>
+  where
+    T: Serialize + DeserializeOwned,
+  {
+    let observed = ensure_unchanged::<T>(NATIVE_FIELDS)?;
+    ensure_that(observed, "unrecognized fields keep their native TOML types", |checked| {
+      let Some(fields) = checked.parsed.as_ref().ok().and_then(|entries| entries.get("dep")).map(&rest) else {
+        return false;
+      };
+      fields.get("count").and_then(Value::as_integer) == Some(7)
+        && fields.get("enabled").and_then(Value::as_bool) == Some(false)
+        && fields.get("observed").is_some_and(Value::is_datetime)
+        && fields.get("text").and_then(Value::as_str) == Some("1979-05-27T07:32:00-07:00")
+    })
+    .map_err(Box::new)
+  }
+
+  #[test]
+  fn dependency_fields_retain_toml_types() -> Result<(), RoundTripFailure<Dependency>> {
+    ensure_native_fields(|dependency: &Dependency| &dependency.rest).map(drop)
+  }
+
+  #[test]
+  fn patch_fields_retain_toml_types() -> Result<(), RoundTripFailure<Patch>> {
+    ensure_native_fields(|patch: &Patch| &patch.rest).map(drop)
   }
 
   #[test]

@@ -181,12 +181,13 @@ fn record_diagnostic(
     entry.success = false;
   }
   let normalized = normalize::diagnostics(&cargo_message.message.rendered, &Context {
-    krate:             &name.0,
-    source_dir:        &project.source_dir,
-    workspace:         &project.workspace,
-    input_file:        &case.path,
-    target_dir:        &project.target_dir,
-    path_dependencies: &project.path_dependencies,
+    krate:               &name.0,
+    source_dir:          project.source_dir.as_ref(),
+    relative_source_dir: project.relative_source_dir.as_ref(),
+    workspace:           project.workspace.as_ref(),
+    input_file:          &case.path,
+    target_dir:          project.target_dir.as_ref(),
+    path_dependencies:   &project.path_dependencies,
   });
   entry.stderr.concat(&normalized);
 }
@@ -239,18 +240,19 @@ mod tests {
 
   fn project(fixture: &TempDir) -> Project {
     Project {
-      dir:               Directory::new(fixture.child("generated")),
-      source_dir:        Directory::new(fixture.child("source")),
-      target_dir:        Directory::new(fixture.child("target")),
-      name:              "demo-tests".to_owned(),
-      update:            Update::Verify,
-      selected:          Selected::Both,
-      features:          None,
-      workspace:         Directory::new(fixture.path()),
-      path_dependencies: Vec::new(),
-      manifest:          generated_manifest_fixture("demo-tests"),
-      keep_going:        KeepGoing::No,
-      rustc_threads:     RustcThreads::CompilerDefault,
+      dir:                 Directory::new(fixture.child("generated")),
+      source_dir:          Directory::new(fixture.child("source")),
+      relative_source_dir: Directory::new("../source"),
+      target_dir:          Directory::new(fixture.child("target")),
+      name:                "demo-tests".to_owned(),
+      update:              Update::Verify,
+      selected:            Selected::Both,
+      features:            None,
+      workspace:           Directory::new(fixture.path()),
+      path_dependencies:   Vec::new(),
+      manifest:            generated_manifest_fixture("demo-tests"),
+      keep_going:          KeepGoing::No,
+      rustc_threads:       RustcThreads::CompilerDefault,
     }
   }
 

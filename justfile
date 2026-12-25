@@ -114,6 +114,10 @@ update:
 outdated:
     template outdated
 
+# Publish the selected packages with Cargo's registry and scope options.
+publish *args:
+    template publish --from "{{invocation_directory()}}" {{args}}
+
 # Apply the configured or explicitly selected template branch without merging
 # template history; the sidecar remains the sole steady-state source authority.
 update-template *args:

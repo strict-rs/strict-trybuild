@@ -1,13 +1,13 @@
 ## Compile-fail tests
 
-A minimal trybuild setup looks like this:
+Put the test in `tests/ui.rs` and the failing source files under `tests/ui/`.
 
 ```rust
 #[test]
-fn ui() {
+fn ui() -> Result<(), trybuild::TryBuildError> {
     let mut t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/*.rs");
-    t.run().unwrap();
+    t.run()
 }
 ```
 

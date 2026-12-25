@@ -1,0 +1,12 @@
+# Registry credentials come from read-only workflow secrets.
+[registries.cargo-upgrade]
+index = "sparse+https://cargo-upgrade.snoogans.dev/api/v1/crates/"
+credential-provider = ["cargo:token"]
+
+[registries.cargo-strict]
+index = "sparse+https://cargo-strict.snoogans.dev/api/v1/crates/"
+credential-provider = ["cargo:token"]
+
+[registries.strict]
+index = "sparse+https://cargo.snoogans.dev/api/v1/crates/"
+credential-provider = ["cargo:token"]

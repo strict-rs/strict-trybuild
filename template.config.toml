@@ -1,4 +1,4 @@
-schema-version = "0.4.1"
+schema-version = "0.4.2"
 
 [template]
 id = "rust-template"
@@ -30,6 +30,3 @@ behavior = "preserve-native"
 
 [repository]
 stage = "strict"
-dependency-resolution = "registry"
-
-[interaction]

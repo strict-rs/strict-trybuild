@@ -1,0 +1,45 @@
+name: Set up Template
+description: Build the selected Template release with its matching rustc runtime and initialize the repository.
+runs:
+  using: composite
+  steps:
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          .
+          stask
+
+    - name: Configure the hosted runner's Cargo registries
+      shell: bash
+      run: cat "$GITHUB_ACTION_PATH/registries.toml" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+
+    - name: Install the compiler used by the embedded formatter
+      shell: bash
+      run: rustup toolchain install "${TEMPLATE_RUST_TOOLCHAIN:?Set TEMPLATE_RUST_TOOLCHAIN to the release nightly}" --profile minimal --component rustc-dev --component llvm-tools
+
+    - name: Install the published CLI
+      shell: bash
+      run: cargo "+$TEMPLATE_RUST_TOOLCHAIN" install --registry cargo-strict --version "=${TEMPLATE_CLI_VERSION:?Set TEMPLATE_CLI_VERSION to the release version}" --bin template template-cli
+
+    - name: Expose the compiler runtime on Linux
+      if: runner.os == 'Linux'
+      shell: bash
+      run: echo "LD_LIBRARY_PATH=$(rustc "+$TEMPLATE_RUST_TOOLCHAIN" --print sysroot)/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+    - name: Expose the compiler runtime on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      run: echo "DYLD_LIBRARY_PATH=$(rustc "+$TEMPLATE_RUST_TOOLCHAIN" --print sysroot)/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+    - name: Expose Windows runtime DLLs after the Rustup proxies
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        "$(rustc +$env:TEMPLATE_RUST_TOOLCHAIN --print sysroot)\bin" >> $env:GITHUB_PATH
+        (Get-Command rustup).DirectoryName >> $env:GITHUB_PATH
+
+    - name: Initialize repository tools with the installed release
+      shell: bash
+      run: |
+        template version
+        template init

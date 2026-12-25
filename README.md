@@ -3,13 +3,7 @@
 Trybuild
 ========
 
-[<img alt="github" src="https://img.shields.io/badge/github-dtolnay/trybuild-8da0cb?style=for-the-badge&labelColor=555555&logo=github" height="20">](https://github.com/dtolnay/trybuild)
-[<img alt="crates.io" src="https://img.shields.io/crates/v/trybuild.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/trybuild)
-[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-trybuild-66c2a5?style=for-the-badge&labelColor=555555&logo=docs.rs" height="20">](https://docs.rs/trybuild)
-[<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/dtolnay/trybuild/ci.yml?branch=master&style=for-the-badge" height="20">](https://github.com/dtolnay/trybuild/actions?query=branch%3Amaster)
-
-Trybuild is a test harness for invoking rustc on a set of test cases and
-asserting that any resulting error messages are the ones intended.
+The [Strict fork of Trybuild](https://github.com/strict-rs/strict-trybuild) runs Rust compiler tests and checks their diagnostics. If you are migrating from [upstream](https://github.com/dtolnay/trybuild), register cases on a mutable `TestCases` and call `run()` or `try_run()` explicitly. Dropping the collection leaves every case unexecuted.
 
 <p align="center">
 <a href="#compile-fail-tests">
@@ -29,23 +23,25 @@ ordinary API tests.
 Nothing here is specific to macros; trybuild would work equally well for testing
 misuse of non-macro APIs.
 
+With Rust `1.100` or later and the `cargo-strict` registry configured, add this development dependency to the crate that owns the fixtures.
+
 ```toml
 [dev-dependencies]
-trybuild = "1.0"
+trybuild = { version = "1.0.130", registry = "cargo-strict" }
 ```
 
 <br>
 
 ## Compile-fail tests
 
-A minimal trybuild setup looks like this:
+Put the test in `tests/ui.rs` and the failing source files under `tests/ui/`.
 
 ```rust
 #[test]
-fn ui() {
+fn ui() -> Result<(), trybuild::TryBuildError> {
     let mut t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/*.rs");
-    t.run().unwrap();
+    t.run()
 }
 ```
 
@@ -95,7 +91,7 @@ my [procedural macros workshop at Rust Latam][workshop].
 
 ```rust
 #[test]
-fn ui() {
+fn ui() -> Result<(), trybuild::TryBuildError> {
     let mut t = trybuild::TestCases::new();
     t.pass("tests/01-parse-header.rs");
     t.pass("tests/02-parse-body.rs");
@@ -105,7 +101,7 @@ fn ui() {
     //t.pass("tests/06-make-work-in-function.rs");
     //t.pass("tests/07-init-array.rs");
     //t.compile_fail("tests/08-ident-span.rs");
-    t.run().unwrap();
+    t.run()
 }
 ```
 
@@ -120,9 +116,14 @@ Pass tests are considered to succeed if they compile successfully and have a
 
 <br>
 
-## Details
+## Choose how to report results
 
-That's the entire API.
+| Call | Snapshot policy | Result |
+|---|---|---|
+| `run()` | Read `TRYBUILD` from the environment | Print the report and return an error for setup failure, a failed case, or a newly created review snapshot. |
+| `try_run(update)` | Use the supplied `Update` | Return a `Report` without printing. A setup failure returns `Err`. Inspect each `CaseReport::outcome` even when the call succeeds. |
+
+Register passing and failing cases together to run them in declaration order. A generated Cargo project inherits the workspace profiles, referenced dependencies, and patch tables. Local paths resolve from the generated manifest, while diagnostics refer to the original source files. If Cargo rejects a local dependency, check that its package name and version satisfy the inherited requirement.
 
 <br>
 

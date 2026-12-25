@@ -187,6 +187,10 @@ disallowed-types = [
   { path = "std::sync::Condvar", reason = "prefer parking_lot in sync code; use async-aware signalling in async code" },
 ]
 allowed-duplicate-crates = [
+    "lock_api",
+    "parking_lot",
+    "parking_lot_core",
+    "redox_syscall",
     "syn",
     "windows-link",
     "windows-sys",

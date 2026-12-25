@@ -1,12 +1,8 @@
-//! [![github]](https://github.com/dtolnay/trybuild)&ensp;[![crates-io]](https://crates.io/crates/trybuild)&ensp;[![docs-rs]](https://docs.rs/trybuild)
+//! # Compiler diagnostics with explicit execution
 //!
-//! [github]: https://img.shields.io/badge/github-8da0cb?style=for-the-badge&labelColor=555555&logo=github
-//! [crates-io]: https://img.shields.io/badge/crates.io-fc8d62?style=for-the-badge&labelColor=555555&logo=rust
-//! [docs-rs]: https://img.shields.io/badge/docs.rs-66c2a5?style=for-the-badge&labelColor=555555&logo=docs.rs
-//!
-//! <br>
-//!
-//! #### &emsp;A compiler diagnostics testing library in just 3 functions.
+//! Use the [Strict fork](https://github.com/strict-rs/strict-trybuild) from `cargo-strict`.
+//! Register cases on a mutable [`TestCases`] and call [`TestCases::run`] or [`TestCases::try_run`].
+//! Dropping the collection does not execute its cases.
 //!
 //! Trybuild is a test harness for invoking rustc on a set of test cases and
 //! asserting that any resulting error messages are the ones intended.
@@ -28,14 +24,14 @@
 //!
 //! # Compile-fail tests
 //!
-//! A minimal trybuild setup looks like this:
+//! Create `tests/ui.rs` and place the failing source files under `tests/ui/`.
 //!
-//! ```ignore
+//! ```no_run
 //! #[test]
-//! fn ui() {
-//!     let mut t = trybuild::TestCases::new();
-//!     t.compile_fail("tests/ui/*.rs");
-//!     t.run().unwrap();
+//! fn ui() -> Result<(), trybuild::TryBuildError> {
+//!   let mut t = trybuild::TestCases::new();
+//!   t.compile_fail("tests/ui/*.rs");
+//!   t.run()
 //! }
 //! ```
 //!
@@ -78,19 +74,19 @@
 //!
 //! [workshop]: https://github.com/dtolnay/proc-macro-workshop
 //!
-//! ```ignore
+//! ```no_run
 //! #[test]
-//! fn ui() {
-//!     let mut t = trybuild::TestCases::new();
-//!     t.pass("tests/01-parse-header.rs");
-//!     t.pass("tests/02-parse-body.rs");
-//!     t.compile_fail("tests/03-expand-four-errors.rs");
-//!     t.pass("tests/04-paste-ident.rs");
-//!     t.pass("tests/05-repeat-section.rs");
-//!     //t.pass("tests/06-make-work-in-function.rs");
-//!     //t.pass("tests/07-init-array.rs");
-//!     //t.compile_fail("tests/08-ident-span.rs");
-//!     t.run().unwrap();
+//! fn ui() -> Result<(), trybuild::TryBuildError> {
+//!   let mut t = trybuild::TestCases::new();
+//!   t.pass("tests/01-parse-header.rs");
+//!   t.pass("tests/02-parse-body.rs");
+//!   t.compile_fail("tests/03-expand-four-errors.rs");
+//!   t.pass("tests/04-paste-ident.rs");
+//!   t.pass("tests/05-repeat-section.rs");
+//!   // t.pass("tests/06-make-work-in-function.rs");
+//!   // t.pass("tests/07-init-array.rs");
+//!   // t.compile_fail("tests/08-ident-span.rs");
+//!   t.run()
 //! }
 //! ```
 //!
@@ -105,11 +101,9 @@
 //!
 //! # Details
 //!
-//! That is the entire default API. For a panic-free, terminal-free alternative
-//! to [`TestCases::run`] — for example when wrapping trybuild in another
-//! test-support layer — [`TestCases::try_run`] takes the snapshot mode
-//! explicitly and returns a typed [`Report`] of every case's [`Outcome`] (or its
-//! [`TryBuildError`]) as data, writing nothing to the terminal.
+//! [`TestCases::try_run`] takes an explicit [`Update`] and returns a [`Report`] without writing to
+//! the terminal. Setup failures return [`TryBuildError`]. In a completed report, inspect each
+//! [`CaseReport::outcome`] for its [`Outcome`] or error.
 //!
 //! <br>
 //!
@@ -232,8 +226,6 @@
 //! [toolchain]
 //! components = ["rust-src"]
 //! ```
-
-#![doc(html_root_url = "https://docs.rs/trybuild/1.0.127")]
 
 mod internal;
 

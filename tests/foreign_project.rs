@@ -260,6 +260,11 @@ mod tests {
     reason = "the workspace fixture independently defines path resolution, inheritance, and compilation inputs for the real child"
   )]
   fn write_profile_workspace(workspace: &TempDir, member: &Path) -> Result<(), WorkspaceError> {
+    fs::create_dir_all(workspace.child(".cargo"))?;
+    fs::write(
+      workspace.child(".cargo/config.toml"),
+      "[registries.fixture]\nindex = 'sparse+https://example.invalid/'\n",
+    )?;
     fs::write(
       workspace.child("Cargo.toml"),
       r#"
@@ -268,7 +273,7 @@ members = ["member"]
 resolver = "3"
 
 [workspace.dependencies]
-normal_dep = { path = "deps/normal_dep" }
+normal_dep = { package = "profile-library", path = "deps/normal_dep", version = "=0.0.0", registry = "fixture" }
 dev_dep = { path = "deps/dev_dep" }
 target_dep = { path = "deps/target_dep" }
 target_dev_dep = { path = "deps/target_dev_dep" }
@@ -284,7 +289,8 @@ debug-assertions = true
 "#,
     )?;
     for name in INHERITED_ALIASES.into_iter().chain(["build_dep", "unused_dep", "local_dep"]) {
-      write_path_dependency(&workspace.child("deps").join(name), name, "pub fn witness() {}\n")?;
+      let package = if name == "normal_dep" { "profile-library" } else { name };
+      write_path_dependency(&workspace.child("deps").join(name), package, "pub fn witness() {}\n")?;
     }
     write_library(
       member,
@@ -341,17 +347,17 @@ fn main() {
     Ok(())
   }
 
-  /// Run the pass case of the crate at `member`, then require the child to succeed silently and the
-  /// generated manifest for `package` to satisfy `accepts`.
-  fn ensure_generated_pass(
+  /// Check the child's expected Cargo outcome and the corresponding generated manifest together.
+  fn ensure_generated_case(
     fixture: TempDir,
     member: &Path,
     package: &str,
+    child_name: &'static str,
     context: &'static str,
     accepts: fn(&GeneratedManifest) -> bool,
   ) -> Result<(), WorkspaceError> {
     let target = fixture.child("target-root");
-    let child = capture_ignored_test_with("tests::pass_foreign_case_child", |request| {
+    let child = capture_ignored_test_with(child_name, |request| {
       configure_foreign_child(request, member, &target);
     });
     let generated_path = target.join("tests/trybuild").join(package).join("Cargo.toml");
@@ -373,11 +379,31 @@ fn main() {
     let workspace = TempDir::new("foreign-profile")?;
     let member = workspace.child("member");
     write_profile_workspace(&workspace, &member)?;
-    ensure_generated_pass(
+    ensure_generated_case(
       workspace,
       &member,
       "profile-member",
+      "tests::pass_foreign_case_child",
       "the case and member build script use their respective profiles, and the generated manifest inherits only UI dependencies",
+      retains_used_inheritance,
+    )
+  }
+
+  #[test]
+  fn inherited_path_must_satisfy_the_registry_version() -> Result<(), WorkspaceError> {
+    let workspace = TempDir::new("foreign-version")?;
+    let member = workspace.child("member");
+    write_profile_workspace(&workspace, &member)?;
+    fs::write(
+      workspace.child("deps/normal_dep/Cargo.toml"),
+      "[package]\nname = 'profile-library'\nversion = '0.0.1'\nedition = '2024'\n",
+    )?;
+    ensure_generated_case(
+      workspace,
+      &member,
+      "profile-member",
+      "tests::incompatible_version_child",
+      "the generated project retains the rejected version requirement",
       retains_used_inheritance,
     )
   }
@@ -438,10 +464,11 @@ weak = ["opt?/extra"]
     let fixture = TempDir::new("foreign-features")?;
     let member = fixture.child("project");
     write_feature_crate(&fixture, &member)?;
-    ensure_generated_pass(
+    ensure_generated_case(
       fixture,
       &member,
       "feature-member",
+      "tests::pass_foreign_case_child",
       "Cargo accepts the generated manifest, whose features keep entries naming declared dependencies or features and drop the rest",
       translates_features,
     )
@@ -528,11 +555,41 @@ fn main() -> io::Result<()> {
     reason = "the generated manifest oracle checks parsed dependency aliases separately from compilation under the inherited profile"
   )]
   fn retains_used_inheritance(generated: &GeneratedManifest) -> bool {
-    decoded_manifest(generated)
-      .and_then(|manifest| manifest.get("workspace"))
+    let Some(manifest) = decoded_manifest(generated) else {
+      return false;
+    };
+    let Some(deps) = manifest
+      .get("workspace")
       .and_then(|workspace| workspace.get("dependencies"))
       .and_then(toml::Value::as_table)
-      .is_some_and(|deps| deps.len() == INHERITED_ALIASES.len() && INHERITED_ALIASES.into_iter().all(|alias| deps.contains_key(alias)))
+    else {
+      return false;
+    };
+    let local = |entry: &toml::Value| {
+      entry
+        .get("path")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|path| Path::new(path).is_relative())
+    };
+    let field = |key| {
+      deps
+        .get("normal_dep")
+        .and_then(|dep| dep.get(key))
+        .and_then(toml::Value::as_str)
+    };
+    deps.len() == INHERITED_ALIASES.len()
+      && INHERITED_ALIASES.into_iter().all(|alias| deps.get(alias).is_some_and(local))
+      && field("package") == Some("profile-library")
+      && field("version") == Some("=0.0.0")
+      && field("registry") == Some("fixture")
+      && manifest
+        .get("dependencies")
+        .and_then(|entries| entries.get("local_dep"))
+        .is_some_and(local)
+      && manifest
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|bins| bins.len() == 2 && bins.iter().all(local))
   }
 
   /// Check the generated feature table against the fixture's complete expected translation.
@@ -574,6 +631,23 @@ fn main() -> io::Result<()> {
           matches!(report.cases.as_slice(), [case]
         if matches!(case.outcome, Ok(trybuild::Outcome::Passed(_))))
         })
+      },
+    )
+    .map(drop)
+    .map_err(Box::new)
+  }
+
+  #[test]
+  #[ignore = "driven by inherited_path_must_satisfy_the_registry_version via capture_ignored_test_with"]
+  fn incompatible_version_child() -> ChildResult {
+    let mut cases = trybuild::TestCases::new();
+    cases.pass("tests/ui/pass.rs");
+    ensure_that(
+      cases.try_run(trybuild::Update::Verify),
+      "Cargo rejects the inherited path with its mismatched version",
+      |outcome| {
+        matches!(outcome, &Err(trybuild::TryBuildError::Build(trybuild::BuildError::DependencyBuild(ref build)))
+        if build.output.contains("profile-library") && build.output.contains("0.0.0") && build.output.contains("0.0.1"))
       },
     )
     .map(drop)

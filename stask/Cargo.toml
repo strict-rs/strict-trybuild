@@ -1,13 +1,13 @@
 [package]
 name = "stask"
-version = "1.0.128"
+version = "1.0.131"
 edition = "2024"
 authors = ["David Tolnay <dtolnay@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 repository = "https://github.com/strict-rs/strict-trybuild"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
-readme = "../README.md"
+readme = "README.md"
 description = "Repository-specific `x` extension runner for the installed `template` workflow."
 default-run = "stask"
 
@@ -19,21 +19,26 @@ path = "src/lib.rs"
 name = "stask"
 path = "src/main.rs"
 
-[dependencies]
-template-stask = { version = "0.6.2", registry = "strict" }
-
-[dev-dependencies]
-strict-standard = { version = "0.2.0", registry = "strict" }
-strict-test-support = { version = "0.2.0", registry = "strict" }
-template-core = { version = "0.6.2", registry = "strict" }
-
 [workspace]
 resolver = "3"
 
+[dependencies]
+template-stask = { version = "0.17.2", registry = "cargo-strict" }
+
+[dev-dependencies]
+strict-standard = { version = "0.5.4", registry = "cargo-strict" }
+strict-test-support = { version = "0.5.4", registry = "cargo-strict" }
+template-core = { version = "0.17.2", registry = "cargo-strict" }
+
+[patch.strict]
+logos = { version = "0.17.3", registry = "cargo-strict" }
+thiserror = { version = "2.1.2", registry = "cargo-strict" }
+
 [patch.crates-io]
-proc-macro2 = { version = "=1.0.108", registry = "strict" }
-quote = { version = "=1.0.48", registry = "strict" }
-syn = { version = "=3.0.11", registry = "strict" }
+thiserror = { version = "2.1.2", registry = "cargo-strict" }
+proc-macro2 = { version = "1.0.113", registry = "cargo-upgrade" }
+quote = { version = "1.0.50", registry = "cargo-upgrade" }
+syn = { version = "3.0.14", registry = "cargo-upgrade" }
 
 [lints.rust]
 unsafe_code = "forbid"

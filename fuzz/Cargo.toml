@@ -1,26 +1,18 @@
 [package]
 name = "fuzz"
 publish = false
-version = "1.0.127"
+version = "1.0.131"
 authors = ["David Tolnay <dtolnay@gmail.com>", "Takumi Shimada <hello@takumi.earth>"]
 edition = "2024"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/dtolnay/trybuild"
+repository = "https://github.com/strict-rs/strict-trybuild"
 
 [package.metadata]
 cargo-fuzz = true
 
 [dependencies]
-serde = "1.0.228"
-serde_derive = "1.0.228"
 libfuzzer-sys = "0.4"
-
-# cargo-machete scans only this crate's own sources textually; serde/serde_derive
-# are used inside the library files white-box-included via #[path] in
-# fuzz_targets/normalize.rs (sys/directory.rs, model.rs), which machete cannot
-# attribute to this crate.
-[package.metadata.cargo-machete]
-ignored = ["serde", "serde_derive"]
 
 [[bin]]
 name = "normalize"
@@ -30,6 +22,7 @@ doc = false
 bench = false
 
 [workspace]
+resolver = "3"
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Lint policy — rustc
@@ -347,7 +340,7 @@ struct_excessive_bools                   = "deny"
 # Large things hiding copy-paste
 large_enum_variant                       = "deny"
 large_stack_arrays                       = "deny"
-large_stack_frames                       = "deny"
+large_unopt_stack_frames                 = "deny"
 large_types_passed_by_value              = "deny"
 large_include_file                       = "deny"
 large_digit_groups                       = "deny"

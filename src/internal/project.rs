@@ -46,29 +46,31 @@ pub(in crate::internal) type Result<T> = StdResult<T, ProjectError>;
 #[derive(Debug)]
 pub(in crate::internal) struct Project {
   /// The generated project's directory, under `<target>/tests/trybuild/<crate>/`.
-  pub dir:               Directory,
+  pub dir:                 Directory,
   /// The crate-under-test's manifest directory.
-  pub source_dir:        Directory,
+  pub source_dir:          Directory,
+  /// The same directory as seen by rustc from the generated Cargo project.
+  pub relative_source_dir: Directory,
   /// The workspace's target directory.
-  pub target_dir:        Directory,
+  pub target_dir:          Directory,
   /// The generated package's name, `<crate>-tests`.
-  pub name:              String,
+  pub name:                String,
   /// Snapshot update mode selected by the `TRYBUILD` environment variable.
-  pub update:            Update,
+  pub update:              Update,
   /// Which kinds of case — pass and/or `compile_fail` — were registered.
-  pub selected:          Selected,
+  pub selected:            Selected,
   /// The feature set to build the cases with, if detected.
-  pub features:          Option<Vec<String>>,
+  pub features:            Option<Vec<String>>,
   /// The workspace root directory.
-  pub workspace:         Directory,
+  pub workspace:           Directory,
   /// Path dependencies of the crate under test, kept for diagnostic normalization.
-  pub path_dependencies: Vec<PathDependency>,
+  pub path_dependencies:   Vec<PathDependency>,
   /// The synthesized `Cargo.toml` for the generated project.
-  pub manifest:          Manifest,
+  pub manifest:            Manifest,
   /// Whether the installed cargo supports `--keep-going` (enables batched builds).
-  pub keep_going:        KeepGoing,
+  pub keep_going:          KeepGoing,
   /// The thread policy used for dependency and test compilation.
-  pub rustc_threads:     RustcThreads,
+  pub rustc_threads:       RustcThreads,
 }
 
 /// Which kinds of test case were registered, replacing the former pair of

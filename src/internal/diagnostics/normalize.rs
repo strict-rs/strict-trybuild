@@ -23,6 +23,8 @@ use self::Normalization::HeadingNote;
 use self::Normalization::LinesOutsideInputFile;
 use self::Normalization::MorePathDependencies;
 use self::Normalization::PathDependencies;
+use self::Normalization::ProjectRelativePaths;
+use self::Normalization::QuotedProjectPaths;
 use self::Normalization::RelativeToDir;
 use self::Normalization::RustLib;
 use self::Normalization::SeparateCrateNameInOutPath;
@@ -40,24 +42,25 @@ use self::Normalization::UnindentSuggestion;
 use self::Normalization::WorkspaceLines;
 use crate::internal::model::PathDependency;
 use crate::internal::model::PathDependencyClass;
-use crate::internal::sys::directory::Directory;
 
 /// The per-diagnostic context the normalizer needs to recognize and rewrite
 /// environment-specific paths and names.
 #[derive(Copy, Clone)]
 pub(in crate::internal) struct Context<'a> {
   /// The generated test crate's name, rewritten to `$CRATE`.
-  pub krate:             &'a str,
-  /// The crate-under-test's manifest directory, rewritten to `$DIR`.
-  pub source_dir:        &'a Directory,
+  pub krate:               &'a str,
+  /// The crate-under-test's manifest directory with its trailing separator, rewritten to `$DIR`.
+  pub source_dir:          &'a Path,
+  /// Cargo's relative spelling of the same directory for the generated targets.
+  pub relative_source_dir: &'a Path,
   /// The workspace root directory, rewritten to `$WORKSPACE`.
-  pub workspace:         &'a Directory,
+  pub workspace:           &'a Path,
   /// The test's own source file, whose line numbers are preserved.
-  pub input_file:        &'a Path,
+  pub input_file:          &'a Path,
   /// The workspace target directory, recognized to rewrite `$OUT_DIR`.
-  pub target_dir:        &'a Directory,
+  pub target_dir:          &'a Path,
   /// Path dependencies of the crate under test, rewritten to `$<NAME>`.
-  pub path_dependencies: &'a [PathDependency],
+  pub path_dependencies:   &'a [PathDependency],
 }
 
 /// Declares the ordered `Normalization` enum from a list of step names.
@@ -113,6 +116,8 @@ normalizations! {
     CustomRegistry,
     MorePathDependencies,
     SeparateCrateNameInOutPath,
+    ProjectRelativePaths,
+    QuotedProjectPaths,
     // New normalization steps are to be inserted here at the end so that any
     // snapshots saved before your normalization change remain passing.
 }
@@ -295,7 +300,7 @@ impl Filter<'_> {
     line = line.replace('\\', "/");
     let line_lower = line.to_ascii_lowercase();
     let target_dir_pat = lower_slash(&self.context.target_dir.to_string_lossy());
-    let source_dir_pat = lower_slash(&self.context.source_dir.to_string_lossy());
+    let source_dir_pat = self.source_pattern(&line_lower, indent.saturating_add(4));
 
     let mut other_crate = false;
     if line_lower.find(&target_dir_pat) == Some(indent.saturating_add(4)) {
@@ -332,6 +337,29 @@ impl Filter<'_> {
     }
 
     line
+  }
+
+  /// Recognize the generated project's source prefix only at the start of a location.
+  /// An extra parent traversal points outside the crate and must retain its own identity.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "source classification selects one directory spelling before the shared input-file and line-number rules"
+  )]
+  fn source_pattern(&self, location: &str, start: usize) -> String {
+    if self.normalization >= ProjectRelativePaths
+      && let Some(path) = location.get(start..)
+      && let Some(relative) = self.project_prefix(path)
+    {
+      return relative;
+    }
+    lower_slash(&self.context.source_dir.to_string_lossy())
+  }
+
+  /// Match the complete directory used by Cargo without consuming a path to a sibling crate.
+  fn project_prefix(&self, normalized_path: &str) -> Option<String> {
+    let relative = lower_slash(&self.context.relative_source_dir.to_string_lossy());
+    let tail = normalized_path.strip_prefix(&relative)?;
+    (!tail.starts_with("../")).then_some(relative)
   }
 
   /// Rewrites a source-dir-relative location to `$DIR`. Returns `true` when
@@ -531,8 +559,40 @@ impl Filter<'_> {
     line = line.replace(self.context.krate, "$CRATE");
     line = replace_case_insensitive(&line, &self.context.source_dir.to_string_lossy(), "$DIR/");
     line = replace_case_insensitive(&line, &self.context.workspace.to_string_lossy(), "$WORKSPACE/");
+    if self.normalization >= QuotedProjectPaths && line.contains('`') {
+      line = self.quoted_sources(&line);
+    }
 
     Some(line)
+  }
+
+  /// Rustc can repeat a generated binary's path inside a backtick-delimited suggestion.
+  /// Leave ordinary prose, code fragments, and incomplete quotes intact.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "compiler suggestions delimit paths differently from source locations and retain the $DIR marker"
+  )]
+  fn quoted_sources(&self, line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, opened)) = rest.split_once('`')
+      && let Some((quoted, after)) = opened.split_once('`')
+    {
+      output.push_str(before);
+      output.push('`');
+      if let Some(prefix) = self.project_prefix(&lower_slash(quoted))
+        && let Some(suffix) = quoted.get(prefix.len()..)
+      {
+        output.push_str("$DIR/");
+        output.push_str(&suffix.replace('\\', "/"));
+      } else {
+        output.push_str(quoted);
+      }
+      output.push('`');
+      rest = after;
+    }
+    output.push_str(rest);
+    output
   }
 
   /// Collapses a long verbose "the following types implement trait" listing to

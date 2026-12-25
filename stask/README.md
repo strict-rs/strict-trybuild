@@ -4,7 +4,7 @@
 
 This crate is the consumer-compiled repository-specific extension seam. It exposes only the guarded `x` router; every standard repository workflow is provided by the installed `template` binary and reached through the root `justfile`.
 
-Local tests cover composition of this repository’s registry. Reusable runner, command, policy, update, documentation, analysis, and Cargo behavior is tested in the owning `template-rs` crate.
+`template-stask` tests the shared runner and empty registry. Consumers add tests for the commands they register.
 
 ## Entry Point
 
@@ -14,15 +14,17 @@ Installed commands use the independent `RunnerMode::Installed` identity and may 
 
 ## Generated Markdown
 
-Generated Markdown is not composed in this crate. `template agent generate` materializes the `[guidance.source]` branch, discovers `<guidance-source-repo>/<fragments-root>/**`, overlays optional `<consumer-repo>/docs/fragments/**`, validates and renders the complete plan, writes changed targets atomically, and cleans the temporary checkout.
+Generated Markdown is not composed in this crate. `template docs gen` materializes the `[guidance.source]` branch, discovers `<guidance-source-repo>/<fragments-root>/**`, overlays optional `<consumer-repo>/docs/fragments/**`, validates and renders the complete plan, writes changed targets atomically, and cleans the temporary checkout.
 
-Edit `<consumer-repo>/docs/fragments/stask/AGENTS.md/*.md` and `<consumer-repo>/docs/fragments/stask/README.md/*.md` for this target; in this checkout those paths are `rust-template/docs/fragments/stask/AGENTS.md/*.md` and `rust-template/docs/fragments/stask/README.md/*.md`. Then run `just gen-md`. Use `just migrate-md <PATH>` to split existing maintained Markdown into target-local fragment inputs.
+Edit `docs/fragments/stask/AGENTS.md/*.md` and `docs/fragments/stask/README.md/*.md` relative to the repository being maintained. Then run `just gen-md`. Use `just migrate-md <PATH>` to split existing maintained Markdown into target-local fragment inputs.
 
 ## Source Map
 
 ```text
 stask/
-|-- Cargo.toml          # template-core + template-stask composition only
+|-- Cargo.toml          # private workspace, runner dependencies, patches, and lints
+|-- Cargo.lock          # resolved runner graph
+|-- clippy.toml         # runner lint baseline and graph-specific allowances
 |-- README.md           # generated from branch guidance plus local overlays
 |-- AGENTS.md           # generated maintainer guidance
 `-- src/
@@ -41,6 +43,6 @@ Changes needed by more than one repository belong in the capability-owning `temp
 
 ## Workspace Setup
 
-A consumer workspace needs the installed `template` executable for standard workflows and Git dependencies on `template-core` plus `template-stask` only when it retains repository-specific `x` extensions. The root `justfile` dispatches standard recipes to `template` and reserves local compilation for `just x`.
+The root `justfile` dispatches standard workflows to the installed `template` executable. `just x` selects `stask/Cargo.toml` and compiles the private runner against a published `template-stask`. Declare extension dependencies directly in that manifest. When a handler uses `template-core`, select the same release and registry as the runner. Refresh and commit `stask/Cargo.lock` with the manifest.
 
 Run `just init` once to install developer tools and the `template precommit` hook launcher.

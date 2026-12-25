@@ -12,22 +12,24 @@ use crate::internal::model::PathDependencyClass;
 use crate::internal::sys::directory::Directory;
 
 struct Fixture {
-  source_dir: Directory,
-  workspace:  Directory,
-  target_dir: Directory,
-  input_file: PathBuf,
-  path_deps:  Vec<PathDependency>,
+  source_dir:          Directory,
+  relative_source_dir: Directory,
+  workspace:           Directory,
+  target_dir:          Directory,
+  input_file:          PathBuf,
+  path_deps:           Vec<PathDependency>,
 }
 
 impl Fixture {
   fn new() -> Self {
     let dep_dir = Directory::new("/vendor/helper");
     Self {
-      source_dir: Directory::new("/workspace/crate"),
-      workspace:  Directory::new("/workspace"),
-      target_dir: Directory::new("/workspace/target"),
-      input_file: PathBuf::from("tests/ui/case.rs"),
-      path_deps:  vec![PathDependency {
+      source_dir:          Directory::new("/workspace/crate"),
+      relative_source_dir: Directory::new("../../../../crate"),
+      workspace:           Directory::new("/workspace"),
+      target_dir:          Directory::new("/workspace/target"),
+      input_file:          PathBuf::from("tests/ui/case.rs"),
+      path_deps:           vec![PathDependency {
         name:            "helper".to_owned(),
         normalized_path: dep_dir,
         class:           PathDependencyClass::LegacyTopLevel,
@@ -37,12 +39,13 @@ impl Fixture {
 
   fn context(&self) -> Context<'_> {
     Context {
-      krate:             "demo",
-      source_dir:        &self.source_dir,
-      workspace:         &self.workspace,
-      input_file:        &self.input_file,
-      target_dir:        &self.target_dir,
-      path_dependencies: &self.path_deps,
+      krate:               "demo",
+      source_dir:          self.source_dir.as_ref(),
+      relative_source_dir: self.relative_source_dir.as_ref(),
+      workspace:           self.workspace.as_ref(),
+      input_file:          &self.input_file,
+      target_dir:          self.target_dir.as_ref(),
+      path_dependencies:   &self.path_deps,
     }
   }
 
@@ -90,6 +93,37 @@ type InputComparison = Result<(String, &'static str), ComparisonFailure<String, 
 /// Check that the newest normalization keeps `input` unchanged.
 fn ensure_unchanged(input: &'static str, context: &'static str) -> InputComparison {
   ensure_eq(Fixture::new().preferred(input), input, context)
+}
+
+#[test]
+fn generated_locations_preserve_the_input_and_distinguish_neighboring_crates() -> Result<(), Box<PredicateFailure<normalize::Variations>>> {
+  ensure_appended_rewrite(
+    "error: example\n --> ../../../../crate/tests/ui/case.rs:5:6\n ::: ../../../../crate-other/tests/ui/case.rs:7:8\n",
+    "error: example\n --> tests/ui/case.rs:5:6\n ::: ../../../../crate-other/tests/ui/case.rs:7:8\n",
+    "only the generated project's complete source directory prefix belongs to the tested crate",
+  )
+  .map(drop)
+}
+
+#[test]
+fn generated_paths_in_suggestions_preserve_the_input_spelling_and_older_snapshots()
+-> Result<(), Box<PredicateFailure<normalize::Variations>>> {
+  ensure_appended_rewrite(
+    "help: consider adding a `main` function to `../../../../crate/tests/ui/case.rs` or `..\\..\\..\\..\\Crate\\Tests\\Mixed.rs`\n",
+    "help: consider adding a `main` function to `$DIR/tests/ui/case.rs` or `$DIR/Tests/Mixed.rs`\n",
+    "normalize both path separators in quoted suggestions and keep the historical rendering available",
+  )
+  .map(drop)
+}
+
+#[test]
+fn unrelated_text_and_quoted_paths_outside_the_crate_keep_their_identity() -> Result<(), ComparisonFailure<String, &'static str>> {
+  ensure_unchanged(
+    "help: `../../../../crate-other/test.rs`, `../../../../crate/../other/test.rs`, and `prefix/../../../../crate/test.rs`\nnote: \
+     ../../../../crate/unquoted.rs and `../../../../crate/unfinished.rs\n",
+    "only a complete quoted path rooted at the tested source directory is a generated source reference",
+  )
+  .map(drop)
 }
 
 #[test]

@@ -3,18 +3,22 @@
 //! under test in the sibling `dependencies` module.
 
 use std::collections::BTreeMap as Map;
+use std::path::Path;
 use std::path::PathBuf;
 
+use serde::ser::Error as _;
 use serde::ser::SerializeMap as _;
 use serde::ser::Serializer;
 use serde_derive::Deserialize;
 use serde_derive::Serialize;
+use toml::ser::Error as TomlSerError;
 
 use crate::internal::model::Name;
 use crate::internal::project::dependencies::Dependency;
 use crate::internal::project::dependencies::Patch;
 use crate::internal::project::dependencies::RegistryPatch;
 use crate::internal::project::dependencies::TargetDependencies;
+use crate::internal::sys::directory::Directory;
 
 /// The generated project's `Cargo.toml`, ready to serialize to disk.
 #[derive(Serialize, Debug)]
@@ -48,6 +52,66 @@ pub(in crate::internal) struct Manifest {
   /// The `[replace]` table copied from the workspace root.
   #[serde(skip_serializing_if = "Map::is_empty")]
   pub replace:        Map<String, Patch>,
+}
+
+impl Manifest {
+  /// Express the resolved inputs relative to the generated Cargo project. Diagnostic
+  /// attribution uses the original source and dependency paths held by the runner.
+  ///
+  /// # Errors
+  ///
+  /// Returns a serialization error if an input and the project have no common filesystem root.
+  pub(in crate::internal) fn render(&mut self, project: &Directory) -> Result<String, TomlSerError> {
+    let inherited = self
+      .workspace
+      .iter_mut()
+      .flat_map(|workspace| workspace.dependencies.values_mut());
+    let targeted = self
+      .target
+      .values_mut()
+      .flat_map(|target| target.dependencies.values_mut().chain(target.dev_dependencies.values_mut()));
+    for dependency in self.dependencies.values_mut().chain(inherited).chain(targeted) {
+      if let Some(path) = dependency.path.as_mut() {
+        *path = Directory::new(project_path(project, path.as_ref())?);
+      }
+    }
+    let patches = self.patch.values_mut().flat_map(|registry| registry.crates.values_mut());
+    for entry in patches.chain(self.replace.values_mut()) {
+      if let Some(path) = entry.path.as_mut() {
+        *path = project_path(project, path)?;
+      }
+    }
+    for bin in &mut self.bins {
+      bin.path = project_path(project, &bin.path)?;
+    }
+    toml::to_string(self)
+  }
+}
+
+/// Keep already-local targets such as `main.rs` and preserve the spelling of source
+/// components below the common ancestor, including symlinks and parent traversals.
+///
+/// # Errors
+///
+/// Returns a serialization error when the two paths have no common filesystem root.
+pub(in crate::internal) fn project_path(project: &Directory, path: &Path) -> Result<PathBuf, TomlSerError> {
+  if path.is_relative() {
+    return Ok(path.to_owned());
+  }
+  let mut relative = PathBuf::new();
+  for ancestor in project.as_ref().ancestors() {
+    if let Ok(suffix) = path.strip_prefix(ancestor) {
+      relative.push(suffix);
+      if relative.as_os_str().is_empty() {
+        relative.push(".");
+      }
+      return Ok(relative);
+    }
+    relative.push("..");
+  }
+  Err(TomlSerError::custom(
+    "a Cargo input cannot be expressed relative to the generated project on a different filesystem root",
+  ))
 }
 
 /// The generated project's `[package]` table.
@@ -127,12 +191,70 @@ fn empty_patch(patch: &Map<String, RegistryPatch>) -> bool {
 
 #[cfg(test)]
 mod tests {
+  use strict_test_support::TempDir;
   use strict_test_support::ensure_that;
-  use toml::ser::Error as TomlSerError;
+  use toml::de::Error as TomlDeError;
 
   use super::*;
   use crate::internal::project::dependencies::GitSource;
   use crate::internal::test_support::TestResult;
+  use crate::internal::test_support::generated_manifest_fixture;
+
+  /// Native inputs, synthesis result, and decoded Cargo tables.
+  type CargoPaths = (
+    TempDir,
+    Manifest,
+    Result<String, TomlSerError>,
+    Option<Result<toml::Table, TomlDeError>>,
+  );
+
+  #[test]
+  fn local_overrides_retain_their_incoming_sources_and_project_relative_paths() -> TestResult<CargoPaths> {
+    let fixture = TempDir::new("manifest-paths")?;
+    let project = Directory::new(fixture.child("target/tests"));
+    let local_patch = |path: &str| Patch {
+      path: Some(fixture.child(path)),
+      git:  GitSource::default(),
+      rest: Map::new(),
+    };
+    let mut manifest = generated_manifest_fixture("paths");
+    manifest.patch = [("crates-io", "native"), ("alternate", "checked")]
+      .map(|(registry, dir)| {
+        (registry.to_owned(), RegistryPatch {
+          crates: Map::from([("library".to_owned(), local_patch(dir))]),
+        })
+      })
+      .into();
+    manifest.replace = Map::from([("other:1.0.0".to_owned(), local_patch("replacement"))]);
+    let rendered = manifest.render(&project);
+    let parsed = rendered.as_deref().ok().map(toml::from_str::<toml::Table>);
+    ensure_that(
+      (fixture, manifest, rendered, parsed),
+      "each override keeps its source and selects its own directory",
+      |observed| {
+        let Some(tables) = observed.3.as_ref().and_then(|parsed_table| parsed_table.as_ref().ok()) else {
+          return false;
+        };
+        let local = |entry: Option<&toml::Value>, name: &str| {
+          entry
+            .and_then(|value| value.get("path"))
+            .and_then(toml::Value::as_str)
+            .is_some_and(|value| Path::new(value) == Path::new("../..").join(name))
+        };
+        let patched = |name| {
+          tables
+            .get("patch")
+            .and_then(|patch| patch.get(name))
+            .and_then(|registry| registry.get("library"))
+        };
+        local(patched("crates-io"), "native")
+          && local(patched("alternate"), "checked")
+          && local(tables.get("replace").and_then(|replace| replace.get("other:1.0.0")), "replacement")
+      },
+    )
+    .map(drop)
+    .map_err(Into::into)
+  }
 
   /// Manifest, insertion outcomes, and both serialized forms.
   type PatchObservation = (

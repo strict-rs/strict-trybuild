@@ -22,9 +22,10 @@ macro_rules! test_normalize {
             let context = crate::internal::diagnostics::normalize::Context {
                 krate: "trybuild000",
                 input_file: std::path::Path::new(test_normalize!(@pick "tests/ui/error.rs", $($input)?)),
-                source_dir: &crate::internal::sys::directory::Directory::new(test_normalize!(@pick "/git/trybuild/test_suite", $($dir)?)),
-                workspace: &crate::internal::sys::directory::Directory::new(test_normalize!(@pick "/git/trybuild", $($workspace)?)),
-                target_dir: &crate::internal::sys::directory::Directory::new(test_normalize!(@pick "/git/trybuild/target", $($target)?)),
+                source_dir: std::path::Path::new(concat!(test_normalize!(@pick "/git/trybuild/test_suite", $($dir)?), "/")),
+                relative_source_dir: std::path::Path::new("../../../../test_suite/"),
+                workspace: std::path::Path::new(concat!(test_normalize!(@pick "/git/trybuild", $($workspace)?), "/")),
+                target_dir: std::path::Path::new(concat!(test_normalize!(@pick "/git/trybuild/target", $($target)?), "/")),
                 path_dependencies: &[crate::internal::model::PathDependency {
                     name: String::from("diesel"),
                     normalized_path: crate::internal::sys::directory::Directory::new("/home/user/documents/rust/diesel/diesel"),

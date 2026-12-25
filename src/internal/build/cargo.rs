@@ -634,6 +634,7 @@ mod tests {
     Project {
       dir: Directory::new(fixture.child("project")),
       source_dir: Directory::new(fixture.child("source")),
+      relative_source_dir: Directory::new("../source"),
       target_dir: Directory::new(fixture.child("target")),
       name: project_name.to_owned(),
       update: Update::Verify,

@@ -1,13 +1,7 @@
 Trybuild
 ========
 
-[<img alt="github" src="https://img.shields.io/badge/github-dtolnay/trybuild-8da0cb?style=for-the-badge&labelColor=555555&logo=github" height="20">](https://github.com/dtolnay/trybuild)
-[<img alt="crates.io" src="https://img.shields.io/crates/v/trybuild.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/trybuild)
-[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-trybuild-66c2a5?style=for-the-badge&labelColor=555555&logo=docs.rs" height="20">](https://docs.rs/trybuild)
-[<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/dtolnay/trybuild/ci.yml?branch=master&style=for-the-badge" height="20">](https://github.com/dtolnay/trybuild/actions?query=branch%3Amaster)
-
-Trybuild is a test harness for invoking rustc on a set of test cases and
-asserting that any resulting error messages are the ones intended.
+The [Strict fork of Trybuild](https://github.com/strict-rs/strict-trybuild) runs Rust compiler tests and checks their diagnostics. If you are migrating from [upstream](https://github.com/dtolnay/trybuild), register cases on a mutable `TestCases` and call `run()` or `try_run()` explicitly. Dropping the collection leaves every case unexecuted.
 
 <p align="center">
 <a href="#compile-fail-tests">
@@ -27,9 +21,11 @@ ordinary API tests.
 Nothing here is specific to macros; trybuild would work equally well for testing
 misuse of non-macro APIs.
 
+With Rust `1.100` or later and the `cargo-strict` registry configured, add this development dependency to the crate that owns the fixtures.
+
 ```toml
 [dev-dependencies]
-trybuild = "1.0"
+trybuild = { version = "1.0.130", registry = "cargo-strict" }
 ```
 
 <br>

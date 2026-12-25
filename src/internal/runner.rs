@@ -62,6 +62,7 @@ use crate::internal::project::manifest::Edition;
 use crate::internal::project::manifest::Manifest;
 use crate::internal::project::manifest::Package;
 use crate::internal::project::manifest::Workspace;
+use crate::internal::project::manifest::project_path;
 use crate::internal::project::rustflags::RustcThreads;
 use crate::internal::report::message::render_case;
 use crate::internal::report::message::render_no_tests;
@@ -315,6 +316,7 @@ fn prepare(tests: &mut [ExpandedTest], update: Update) -> error::Result<Project>
 
   let crate_name = &source_manifest.package.name;
   let project_dir = path!(target_dir / "tests" / "trybuild" / crate_name /);
+  let relative_source_dir = Directory::new(project_path(&project_dir, source_dir.as_ref()).map_err(ProjectError::TomlSer)?);
   fs::create_dir_all(&project_dir).map_err(SysError::Io)?;
 
   let project_name = format!("{crate_name}-tests");
@@ -325,6 +327,7 @@ fn prepare(tests: &mut [ExpandedTest], update: Update) -> error::Result<Project>
   Ok(Project {
     dir: project_dir,
     source_dir,
+    relative_source_dir,
     target_dir,
     name: project_name,
     update,
@@ -393,7 +396,7 @@ fn retain_known_features(features: &mut Option<Vec<String>>, manifest: &Manifest
   reason = "project materialization writes the generated crate and completes dependency preparation before case compilation begins"
 )]
 fn write(project: &mut Project, dependency_output: DependencyOutput) -> error::Result<()> {
-  let manifest_toml = toml::to_string(&project.manifest).map_err(ProjectError::TomlSer)?;
+  let manifest_toml = project.manifest.render(&project.dir).map_err(ProjectError::TomlSer)?;
   fs::write(path!(project.dir / "Cargo.toml"), manifest_toml).map_err(SysError::Io)?;
 
   let main_rs = b"fn main() {}\n";

@@ -18,9 +18,9 @@ This repository is a Rust workspace rooted at `Cargo.toml` and a consumer of the
 
 - **Template-maintainer mode:** when a task explicitly changes shared template policy, installed automation, generated-document machinery, or managed artifacts, work in the owning `template-rs`, `rust-template`, or `agents-md-rs` repository rather than forking the behavior locally.
 - **Product-repository mode:** otherwise, the repository's workspace crates and product content are the deliverables. Treat template machinery as support and use declared deviations or repository-specific extensions for genuine local differences.
-- **Policy ownership:** `template.config.toml` selects the template and owns repository preferences, opt-outs and deviations. The selected template publishes shared guidance, gates, artifact contracts, managed children and plugins in `template-policy.toml`, and package identities, branches and allowances in `strict-ecosystem.toml`. Historical sidecars can contain these declarations inline. Do not recreate legacy Cargo metadata or Git-config keys as parallel authority.
-- **Generated outputs:** coverage reports and metrics live under `cov/`; badges live under `badges/`; snapshots and compile diagnostics live beside the tests that own them. The baseline lint references are `template-lint.toml` and `template-clippy.toml`.
-- **Dependencies:** declare external dependencies once in root `[workspace.dependencies]`, then opt member crates into them with `.workspace = true`. Commit the workspace-root `Cargo.lock` to record the resolved registry versions and Git revisions. Each downstream workspace owns its own lockfile.
+- **Policy ownership.** `template.config.toml` selects the template and owns repository preferences, opt-outs, and deviations. The selected template publishes shared guidance, gates, artifact contracts, managed children, and plugins in `template-policy.toml`. In `strict-ecosystem.toml`, `repositories` records package availability by owner and stage, `distribution` selects sources for a consuming package's published dependencies, and `allowances` governs duplicate versions. Preserve the selected template branch independently of package sources.
+- **Generated outputs.** Each active workspace writes reports under its own `cov/`. Badges live under `badges/`. Snapshots and compile diagnostics live beside the tests that own them. The baseline lint references are `template-lint.toml` and `template-clippy.toml`.
+- **Dependencies.** Declare shared product dependencies in `[workspace.dependencies]` and use `.workspace = true` in members. Keep direct dependencies within the checkout on relative paths across workspace boundaries. Each populated Cargo root owns its patches, lockfile policy, and `clippy.toml`. Include each private runner's Cargo-generated lock with its owning commit even when the product ships without a tracked lock. An empty virtual product workspace has no lockfile.
 
 ## Visibility and Reachability Are Contracts
 
@@ -36,8 +36,8 @@ The installed `template` executable is the sole standard command surface. The ro
 
 Reusable behavior belongs to the crate that owns its domain:
 
-- `template-core` owns generic command, process, filesystem, repository-path, Git, TOML, output, temporary-workspace, hook, and runner capabilities.
-- `template-schema` owns versioned declarations and lossless parsing for `template.config.toml`.
+- `template-core` owns generic command, process, filesystem, repository-path, Git, output, temporary-workspace, hook, and runner capabilities.
+- `template-schema` owns versioned declarations and lossless parsing for `template.config.toml`. Use the shared Taplo validation and typed TOML decoding in `template_schema::toml` from Template `0.18` onward. On the `0.17` line, the same capability lives in `template_core::toml`.
 - `template-schema-engine` owns interpretation, validation, compatibility, planning, migration, and artifact reconciliation.
 - `agentic-plugin` owns marketplace JSON and discovery-link mechanics; `template-docs-engine` owns Markdown discovery, migration, rendering, and generation.
 - `template-cargo` owns ordinary Rust/Cargo developer workflows against already-converged files; `template-repo-analyzer` owns read-only facts and reports.
@@ -58,7 +58,13 @@ Keep recipes, shell snippets, and CI YAML thin. Repository analysis is read-only
 - Apply the selected branch snapshot without merging its history. Preserve every field of `[template.source]` the caller did not override.
 - Validate schema compatibility, repository identity, normalized sources and paths, cross-section policy, and every static plan before target writes.
 - Preserve target-owned source, layout, opt-outs, deviations, inactive ecosystems, comments, and unrelated formatting during template-owned adoption.
-- Refresh the entire lockfile recursively after static, transition, or legacy-patch dependency changes. Repeat that refresh after any later first-party or fork dependency or patch changes, before dynamic reconciliation, managed children, plugins, and guidance.
+- For initial releases, check both registry indexes before selecting a dependency source. Only compatible published packages and their required companions can satisfy a caller. An unpublished branch or a legacy `strict` release cannot establish availability. Report a failed lookup without switching registries.
+- Select providers at each managed root. Upgrade products use `cargo-upgrade` when available and retain an applicable upstream source for strict-only packages. Strict products and independent runners prefer `cargo-strict` and use `cargo-upgrade` for compatible upgrade-only providers.
+- During the registry split, combine each repository's work into one bootstrap commit and release group per stage. Verify each package's prerequisites and resume dependent packages from the same commit. Wait for the full provider group before updating consumers. Only after bootstrap finishes on both registries may each stage combine its remaining changes in one post-bootstrap commit and release group. A private runner or lockfile update alone requires no product release.
+- Reusable upgrade libraries retain compatible upstream declarations for external dependencies. Declare fork-specific APIs and coordinated siblings directly. Apply `[distribution.<stage>.<consumer>]` by consuming package and actual dependency name behind any alias. Preserve features, targets, and dependency kinds. A rule alone cannot establish availability.
+- Refresh each affected lockfile recursively after static, transition, or legacy-patch changes and again after later dependency or patch changes. Check resolved sources before dynamic reconciliation, managed children, plugins, and guidance. Derive catalog allowances by package presence in each root, even at one version. Review additional duplicates separately.
+- Preserve versionless private paths and keep registry coordinates on distributable dependencies. First-party packages publish only to `cargo-strict` unless the maintainer selects another destination. The `just publish` recipe forwards the caller's directory, destination, and package selection.
+- Patch each original incoming source at the resolving root. Trace the actual dependencies of the product, private runner, and auxiliary workspaces separately, including inherited Cargo settings. A dependency's patches do not reach its consumers. Exercise the same caller with the unpatched package and with managed root patches. Check the defining package IDs for exchanged types, delivery through shared runtimes, and a single provider for each `links` value across optional integrations.
 - Preserve the previous template source until reconciliation, cleanup, and guidance generation succeed. Retire legacy `[workspace.metadata.config]` and `rust-template.url` inputs only after semantic equivalence and successful migration. Never create a second source authority.
 - Keep individual writes atomic and reruns convergent. Clean up every allocated workspace and preserve both errors when an operation and its cleanup fail.
 
@@ -72,7 +78,8 @@ Keep recipes, shell snippets, and CI YAML thin. Repository analysis is read-only
 ### Gate selection
 
 - Run the full-workspace `just fmt`, `just lint`, and `just test-all` gates for normal code changes. Scoped checks provide diagnostic evidence only.
-- Prefer the repository's full `just ci` workflow for broader tooling changes. Run `just hack` for behavior that differs across feature combinations.
+- Finish all known repairs affecting a check's inputs before rerunning it. Use nightly Rustfmt, respecting a dated nightly pin. Reserve `just ci` for automation and run `just hack` only with explicit authorization.
+- Let the caller select compact output for an invocation. Keep persistent Cargo and `uv` commands free of output suppression and frozen resolution defaults. Preserve machine-readable output, progress, and actionable failures on their intended channels.
 - Inspect real coverage results for touched files. Fix structural duplication at its owner. Never add filler tests, static exclusions, or ignore files to hide findings.
 - Run mutation workflows only with explicit authorization. Keep cfg-aware applicability consistent across local and fleet execution.
 
@@ -124,7 +131,7 @@ Common things that fail to compile here but compile elsewhere:
 
 ## Testing Contract
 
-- Keep unit tests adjacent to the code they cover with `#[cfg(test)] mod tests`.
+- Keep each test in the source file of the module that it covers, in an inline `#[cfg(test)] mod tests`. Put a test of several modules one level up, in the source file of the module that can reach all of them.
 - Use clear test names such as `detects_overflow` or `adds_small_values`.
 - Put executable examples in public API docs so `just test-doc` exercises them.
 - **Tests are panic-free** (assertion macros, `unwrap`, `expect`, `panic!`, `proptest!` / `prop_assert*` / `prop_assume!`, etc., are all banned). Use the `strict-test-support` `ensure*` helpers and return their concrete typed assertion failures, or compose heterogeneous failures in a test-owned `thiserror` enum. `TestFailure` owns fixture failures; it is not a conversion target for generic assertion failures.
@@ -132,6 +139,7 @@ Common things that fail to compile here but compile elsewhere:
 - **Property tests** declare the strict `proptest` fork directly: build strategies and combinators through `proptest`, then execute them through `proptest::strict::ensure_property`. Use the generic `strict_test_support::ensure*` assertions inside the property closure and preserve their native failures through the runner's typed result contract. The strict runner is deterministically seeded; `just fuzz` reruns the suite with a random seed for an exploratory entropy run.
 - **Snapshot tests** temporarily go through `strict_test_support::ensure_snapshot` (`snapbox`'s Result-based `Assert::try_eq` behind the vocabulary), comparing rendered text against committed `tests/snapshots/<name>.snap` files. Refresh stale snapshots with `just snap-update` and review the rewritten files with `git diff`.
 - **Compile-diagnostics tests** declare the strict `trybuild` fork directly: create one mutable `trybuild::TestCases`, register both `pass` and `compile_fail` cases, and return its explicit typed `run()` result. Compare compile-fail fixtures against adjacent `.stderr` snapshots and require pass fixtures to compile and run cleanly. Refresh compiler diagnostics with `TRYBUILD=overwrite` and review the rewritten `.stderr` files with `git diff`; keep this signal separate from `SNAPSHOTS` because diagnostics churn with toolchain releases.
+- **Macro tests** call the parsing, validation, and expansion of a procedural macro as ordinary functions over `proc_macro2` tokens, with quoted input, in the modules that own those functions. Test the applied macro in the crate that the generated code names. That crate declares `extern crate self as <name>;` so that the generated paths resolve inside it.
 
 ### Coverage and test quality
 
