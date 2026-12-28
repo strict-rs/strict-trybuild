@@ -88,9 +88,9 @@ toml = "1.2"
 parking_lot = { version = "0.13.4", registry = "cargo-upgrade" }
 
 [patch.crates-io]
-proc-macro2 = { version = "1.0.113", registry = "cargo-upgrade" }
+proc-macro2 = { version = "1.0.114", registry = "cargo-upgrade" }
 quote = { version = "1.0.50", registry = "cargo-upgrade" }
-syn = { version = "3.0.14", registry = "cargo-upgrade" }
+syn = { version = "3.0.15", registry = "cargo-upgrade" }
 
 [lints]
 workspace = true
